@@ -106,12 +106,25 @@ namespace ctrace::stack::analysis::ownership
         }
     };
 
+    /// What a callee leaves in *(arg+offset) on every exit of a kind, when that is no longer what
+    /// the caller passed: null, a value the analysis does not follow, or either. The resource the
+    /// caller passed keeps its own state: another copy of the pointer may still name it.
+    struct PointeeOverwrite
+    {
+        bool mayNull = false;
+        bool mayUnknown = false;
+
+        friend bool operator==(const PointeeOverwrite&, const PointeeOverwrite&) = default;
+    };
+
     struct ExitTransformer
     {
         std::map<unsigned, ParamTransformer> params;       // by parameter index (handles by value)
         std::map<ArgPath, ParamTransformer> pointeeParams; // what happens to *(arg+offset)
         std::map<ArgPath, FreshResource> outArgs;          // the path receives a fresh resource
         FreshResource returns;                             // the return value is a fresh resource
+        // *(arg+offset) rewritten on every exit of this kind
+        std::map<ArgPath, PointeeOverwrite> overwrittenPointees;
         bool present = false;
         std::uint8_t reservedPadding[7] = {};
     };
@@ -131,12 +144,15 @@ namespace ctrace::stack::analysis::ownership
     struct CallEffect
     {
         std::vector<std::pair<LocationId, ParamTransformer>> params;
+        // Slots the callee rewrote, applied after `params`.
+        std::vector<std::pair<LocationId, PointeeOverwrite>> overwrites;
         std::vector<std::pair<LocationId, Certainty>> outArgs; // each has its own site
         std::vector<std::uint32_t> outArgSites;
         std::optional<LocationId> retDest;
         std::uint32_t site = 0; // acquisition site of the returned resource
         Certainty retCertainty = Certainty::Unknown;
-        std::uint8_t reservedPadding[3] = {};
+        bool overwritesCertain = true; // false where the callee may have stopped before them
+        std::uint8_t reservedPadding[2] = {};
     };
 
     struct Event

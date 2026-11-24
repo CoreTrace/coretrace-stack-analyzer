@@ -762,6 +762,7 @@ namespace ctrace::stack::analysis::ownership
                     weak.call.retDest.reset();
                     for (auto& [loc, certainty] : weak.call.outArgs)
                         certainty = Certainty::Conditional;
+                    weak.call.overwritesCertain = false;
                     break;
                 default:
                     break;
@@ -1042,6 +1043,7 @@ namespace ctrace::stack::analysis::ownership
                         recordSummaryRelease(summary, e, *slot, path, true, *slot, transformer);
                     }
                 }
+                addOverwrites(summary, t, call, e);
                 if (t.returns.certainty != Certainty::Unknown && call.getType()->isPointerTy())
                 {
                     e.call.retDest = valueLocation(&call);
@@ -1094,6 +1096,7 @@ namespace ctrace::stack::analysis::ownership
                             recordSummaryRelease(summary, x, *slot, path, true, *slot, transformer);
                         }
                     }
+                    addOverwrites(summary, summary.exceptional, call, x);
                     for (const auto& [path, fresh] : summary.exceptional.outArgs)
                     {
                         if (const auto slot = slotOfArgPath(call, path))
@@ -1106,6 +1109,20 @@ namespace ctrace::stack::analysis::ownership
                     exceptionalSummaryEvents_[&call] = std::move(x);
                 }
                 return e;
+            }
+
+            /// The caller's slots the callee rewrites on every exit of `t`'s kind (`*pp = NULL`
+            /// after releasing `*pp`). An incomplete summary claims nothing.
+            void addOverwrites(const FunctionOwnershipSummary& summary, const ExitTransformer& t,
+                               const llvm::CallBase& call, Event& e)
+            {
+                if (summary.incomplete)
+                    return;
+                for (const auto& [path, overwrite] : t.overwrittenPointees)
+                {
+                    if (const auto slot = slotOfArgPath(call, path))
+                        e.call.overwrites.push_back({*slot, overwrite});
+                }
             }
 
             void unknownCall(const llvm::CallBase& call, const llvm::Function* callee)

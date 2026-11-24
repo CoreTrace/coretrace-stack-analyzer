@@ -247,6 +247,19 @@ namespace ctrace::stack::analysis::ownership
                         s.resources[r] |= image;
                 }
             }
+            // The callee rewrote the caller's slot on every exit: a strong update, as for an
+            // out-param it certainly wrote. Only the slot changes: the resources it held keep the
+            // state the transformers gave them, for every other copy that still names them.
+            for (const auto& [loc, overwrite] : e.call.overwrites)
+            {
+                Contents value;
+                value.mayNull = overwrite.mayNull;
+                value.mayUnknown = overwrite.mayUnknown;
+                if (e.call.overwritesCertain)
+                    s.locations[loc] = value;
+                else
+                    s.locations[loc].merge(value);
+            }
             if (e.call.retDest)
             {
                 acquireInto(facts, s, e.call.site, *e.call.retDest, /*strong=*/true,
@@ -788,15 +801,54 @@ namespace ctrace::stack::analysis::ownership
             }
             return {};
         }
+
+        /// Whether an event may replace what one of `targets` holds, once those locations are
+        /// strongly updatable: a weak write only adds to them.
+        bool replacesSome(const OwnershipFacts& facts, const std::vector<bool>& targets)
+        {
+            const auto target = [&](LocationId loc)
+            { return loc < targets.size() && targets[loc]; };
+            const auto replaces = [&](const Event& e)
+            {
+                switch (e.kind)
+                {
+                case Event::Kind::Acquire:
+                case Event::Kind::Copy:
+                case Event::Kind::Overwrite:
+                    return e.strong && target(e.dst);
+                case Event::Kind::Call:
+                    return (e.call.retDest && target(*e.call.retDest)) ||
+                           std::any_of(e.call.outArgs.begin(), e.call.outArgs.end(),
+                                       [&](const auto& out)
+                                       {
+                                           return out.second == Certainty::Guaranteed &&
+                                                  target(out.first);
+                                       }) ||
+                           (e.call.overwritesCertain &&
+                            std::any_of(e.call.overwrites.begin(), e.call.overwrites.end(),
+                                        [&](const auto& overwrite)
+                                        { return target(overwrite.first); }));
+                default:
+                    return false;
+                }
+            };
+            for (const Block& block : facts.blocks)
+                if (std::any_of(block.events.begin(), block.events.end(), replaces))
+                    return true;
+            for (const Edge& edge : facts.edges)
+                if (std::any_of(edge.events.begin(), edge.events.end(), replaces))
+                    return true;
+            return false;
+        }
     } // namespace
 
     FunctionOwnershipSummary computeSummary(const OwnershipFacts& facts, unsigned iterationLimit,
                                             SummaryWork* work)
     {
         FunctionOwnershipSummary summary;
-        const auto solveCounted = [&](const AbstractState& entry)
+        const auto solveCounted = [&](const OwnershipFacts& solved, const AbstractState& entry)
         {
-            OwnershipResult res = solve(facts, entry, iterationLimit);
+            OwnershipResult res = solve(solved, entry, iterationLimit);
             if (work)
             {
                 ++work->solves;
@@ -844,7 +896,7 @@ namespace ctrace::stack::analysis::ownership
         {
             if (paramTotal == 0 && state != OwnState::Owned)
                 continue;
-            OwnershipResult solved = solveCounted(entryWith(state));
+            OwnershipResult solved = solveCounted(facts, entryWith(state));
             if (solved.incomplete)
             {
                 summary.incomplete = true;
@@ -924,6 +976,60 @@ namespace ctrace::stack::analysis::ownership
                     std::move(fresh);
             }
         }
+        // Pointees the function rewrites on every exit of a kind, read off one more solve with
+        // every parameter Owned, where its writes to a pointee are strong updates: a pointee is
+        // one cell of the caller's memory, named by an argument and a constant offset. (A pointee
+        // reached through a pointer slot may change cells; the other solves keep weak updates.)
+        // Only a strong write can take out of a pointee what the caller passed: without one, no
+        // solve.
+        std::vector<bool> isPointee(facts.locations.size(), false);
+        for (const auto& [path, loc] : facts.pointeeLocations)
+            if (!path.viaPointerSlot)
+                isPointee[loc] = true;
+        const bool replacesPointee = replacesSome(facts, isPointee);
+        OwnershipResult rewritten;
+        if (replacesPointee)
+        {
+            OwnershipFacts strongPointees = facts;
+            for (LocationId loc = 0; loc < isPointee.size(); ++loc)
+                if (isPointee[loc])
+                    strongPointees.locations[loc].strongUpdatable = true;
+            rewritten = solveCounted(strongPointees, entryWith(OwnState::Owned));
+        }
+        if (replacesPointee && !rewritten.incomplete)
+        {
+            for (std::size_t p = facts.paramLocations.size(); p < paramTotal; ++p)
+            {
+                const auto& [path, loc] = facts.pointeeLocations[p - facts.paramLocations.size()];
+                if (path.viaPointerSlot)
+                    continue;
+                const ResourceId passed =
+                    newInstanceOf(paramSiteBase + static_cast<std::uint32_t>(p));
+                for (const bool exceptional : {false, true})
+                {
+                    bool sawExit = false;
+                    bool rewrittenOnEach = true;
+                    PointeeOverwrite value;
+                    for (const ExitRecord& exit : rewritten.exits)
+                    {
+                        if (exit.exceptional != exceptional)
+                            continue;
+                        sawExit = true;
+                        const Contents& c = exit.state.locations[loc];
+                        rewrittenOnEach = rewrittenOnEach && !c.holds(passed);
+                        value.mayNull = value.mayNull || c.mayNull;
+                        // A resource (fresh, or another parameter's) or a value nobody tracks
+                        // cannot be named in the caller: unknown there. A fresh one comes back
+                        // through `outArgs`.
+                        value.mayUnknown =
+                            value.mayUnknown || c.mayUnknown || !c.resources.empty() || c.empty();
+                    }
+                    if (sawExit && rewrittenOnEach)
+                        (exceptional ? summary.exceptional : summary.normal)
+                            .overwrittenPointees[path] = value;
+                }
+            }
+        }
         summary.normal.present = anyNormal;
         summary.exceptional.present = anyExceptional;
         return summary;
@@ -934,7 +1040,8 @@ namespace ctrace::stack::analysis::ownership
         const auto sameExit = [](const ExitTransformer& x, const ExitTransformer& y)
         {
             return x.present == y.present && x.returns == y.returns && x.outArgs == y.outArgs &&
-                   x.params == y.params && x.pointeeParams == y.pointeeParams;
+                   x.params == y.params && x.pointeeParams == y.pointeeParams &&
+                   x.overwrittenPointees == y.overwrittenPointees;
         };
         return a.incomplete == b.incomplete && a.usedArgs == b.usedArgs &&
                sameExit(a.normal, b.normal) && sameExit(a.exceptional, b.exceptional);

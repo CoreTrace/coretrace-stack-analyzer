@@ -1608,6 +1608,18 @@ encodeExitTransformer(const ctrace::stack::analysis::ownership::ExitTransformer&
         pointeeParams.push_back(std::move(p));
     }
     obj["pointeeParams"] = std::move(pointeeParams);
+    llvm::json::Array overwrittenPointees;
+    for (const auto& [path, overwrite] : t.overwrittenPointees)
+    {
+        llvm::json::Object o;
+        o["argIndex"] = static_cast<int64_t>(path.argIndex);
+        o["offset"] = static_cast<int64_t>(path.offset);
+        o["viaPointerSlot"] = path.viaPointerSlot;
+        o["mayNull"] = overwrite.mayNull;
+        o["mayUnknown"] = overwrite.mayUnknown;
+        overwrittenPointees.push_back(std::move(o));
+    }
+    obj["overwrittenPointees"] = std::move(overwrittenPointees);
     llvm::json::Array outArgs;
     for (const auto& [path, fresh] : t.outArgs)
     {
@@ -1704,6 +1716,25 @@ static bool decodeExitTransformer(const llvm::json::Object& obj,
         path.offset = static_cast<std::uint64_t>(*offset);
         path.viaPointerSlot = *via;
         out.pointeeParams[path] = transformer;
+    }
+    const auto* overwrittenPointees = obj.getArray("overwrittenPointees");
+    if (!overwrittenPointees)
+        return false;
+    for (const auto& value : *overwrittenPointees)
+    {
+        const auto* o = value.getAsObject();
+        const auto argIndex = o ? o->getInteger("argIndex") : std::nullopt;
+        const auto offset = o ? o->getInteger("offset") : std::nullopt;
+        const auto via = o ? o->getBoolean("viaPointerSlot") : std::nullopt;
+        const auto mayNull = o ? o->getBoolean("mayNull") : std::nullopt;
+        const auto mayUnknown = o ? o->getBoolean("mayUnknown") : std::nullopt;
+        if (!argIndex || !offset || !via || !mayNull || !mayUnknown)
+            return false;
+        ArgPath path;
+        path.argIndex = static_cast<unsigned>(*argIndex);
+        path.offset = static_cast<std::uint64_t>(*offset);
+        path.viaPointerSlot = *via;
+        out.overwrittenPointees[path] = PointeeOverwrite{*mayNull, *mayUnknown};
     }
     for (const auto& value : *outArgs)
     {
@@ -1839,7 +1870,7 @@ static bool writeSummaryCacheFile(const std::filesystem::path& cacheFile,
     }
 
     llvm::json::Object root;
-    root["schema"] = "resource-summary-cache-v6";
+    root["schema"] = "resource-summary-cache-v7";
     root["functions"] = std::move(functionArray);
 
     std::ofstream out(cacheFile, std::ios::out | std::ios::trunc | std::ios::binary);
@@ -1870,7 +1901,7 @@ readSummaryCacheFile(const std::filesystem::path& cacheFile)
     if (!obj)
         return std::nullopt;
     auto schema = obj->getString("schema");
-    if (!schema || *schema != "resource-summary-cache-v6")
+    if (!schema || *schema != "resource-summary-cache-v7")
         return std::nullopt;
 
     const auto* functions = obj->getArray("functions");
@@ -1988,8 +2019,9 @@ struct ResourceSummaryOperations
     {
         // The version moves with the file schema whenever the analyzer computes different
         // summaries (v6: handing a released resource over leaves it released, and a summary
-        // lists the arguments the function uses).
-        return md5Hex("cross-tu-resource-summary-v6|" + modelHash + "|" + externalHash + "|" +
+        // lists the arguments the function uses; v7: a summary lists the pointees the function
+        // rewrites on every exit, as after free(*pp); *pp = NULL).
+        return md5Hex("cross-tu-resource-summary-v7|" + modelHash + "|" + externalHash + "|" +
                       filterHash + "|" + compileArgsHashes[module] + "|" + irHashes[module]);
     }
     bool usesDiskCache() const
