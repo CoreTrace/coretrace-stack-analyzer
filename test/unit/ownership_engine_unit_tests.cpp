@@ -1573,6 +1573,109 @@ namespace
         }
         return r.failures == 0;
     }
+    // A callee that releases *pp and then writes *pp (#278): its summary says what it leaves
+    // there, and a call rewrites the caller's slot with it. The released resource stays released
+    // for every other copy that names it.
+    bool testPointeeOverwrites(TestReport& r)
+    {
+        using Outcome = ReleaseOutcome;
+        const ArgPath pp = pathOf(0, 0);
+        const StateSet released = StateSet::of(OwnState::Released);
+        // Location 0: the pointee of argument 0, weakly updated as the collector makes it;
+        // location 1: the value read from it.
+        const auto callee = [&](std::size_t blocks, std::vector<Edge> edges)
+        {
+            OwnershipFacts f = facts(blocks, std::move(edges), 2, 0);
+            f.locations[0].kind = LocationKind::ArgPointee;
+            f.locations[0].path = pp;
+            f.locations[0].strongUpdatable = false;
+            f.pointeeLocations = {{pp, 0}};
+            return f;
+        };
+        const auto overwriteOf = [&](const OwnershipFacts& f) -> std::optional<PointeeOverwrite>
+        {
+            const FunctionOwnershipSummary s = computeSummary(f);
+            const auto it = s.normal.overwrittenPointees.find(pp);
+            if (it == s.normal.overwrittenPointees.end())
+                return std::nullopt;
+            return it->second;
+        };
+        {
+            OwnershipFacts f = callee(1, {});
+            f.blocks[0].events = {copy(1, 0), release(1), overwrite(0), exit()};
+            r.expect(computeSummary(f).normal.pointeeParams.at(
+                         pp)[static_cast<std::size_t>(OwnState::Owned)] == released,
+                     "Pointee overwrite: free(*pp); *pp = NULL still releases what *pp held");
+            r.expect(overwriteOf(f) == PointeeOverwrite{true, false},
+                     "Pointee overwrite: free(*pp); *pp = NULL leaves null in *pp");
+            f.blocks[0].events = {copy(1, 0), release(1), overwrite(0, /*unknownValue=*/true),
+                                  exit()};
+            r.expect(overwriteOf(f) == PointeeOverwrite{false, true},
+                     "Pointee overwrite: a value the engine does not follow is unknown");
+            f.blocks[0].events = {copy(1, 0), release(1), exit()};
+            r.expect(!overwriteOf(f), "Pointee overwrite: none when *pp is only released");
+            f.blocks[0].events = {copy(1, 0), release(1), overwrite(0, false, /*strong=*/false),
+                                  exit()};
+            r.expect(!overwriteOf(f), "Pointee overwrite: none after a weak write");
+            f.locations[0].path.viaPointerSlot = true;
+            f.pointeeLocations[0].first.viaPointerSlot = true;
+            f.blocks[0].events = {copy(1, 0), release(1), overwrite(0), exit()};
+            r.expect(!overwriteOf(f),
+                     "Pointee overwrite: none through a pointer slot, which may change cells");
+        }
+        {
+            // free(*pp); if (c) *pp = NULL;
+            OwnershipFacts f =
+                callee(4, {edge(0, 1, {overwrite(0)}), edge(0, 2), edge(1, 3), edge(2, 3)});
+            f.blocks[0].events = {copy(1, 0), release(1)};
+            f.blocks[3].events = {exit()};
+            r.expect(!overwriteOf(f), "Pointee overwrite: none when one path keeps *pp");
+        }
+        {
+            // p = acquire(); q = p; release_and_null(&p); then free(p) and free(q). The address
+            // of p is taken, so its slot is weakly updated by its own writes.
+            const auto caller = [&](bool certain, bool releaseBoth)
+            {
+                Event call = callAt(1, {{0, releasing(released)}});
+                call.call.overwrites = {{0, PointeeOverwrite{true, false}}};
+                call.call.overwritesCertain = certain;
+                OwnershipFacts f = facts(1, {}, 2, 1);
+                f.locations[0].strongUpdatable = false;
+                f.blocks[0].events = {acquire(0, 0), copy(1, 0), call};
+                if (releaseBoth)
+                    f.blocks[0].events.insert(f.blocks[0].events.end(),
+                                              {releaseAt(0, 2), releaseAt(1, 3)});
+                f.blocks[0].events.push_back(exit());
+                return f;
+            };
+            const AbstractState after =
+                solve(caller(true, false), entryOf(caller(true, false))).exits.at(0).state;
+            const ResourceId r0 = newInstanceOf(0);
+            r.expect(after.locations[0].resources.empty() && after.locations[0].mayNull &&
+                         !after.locations[0].mayUnknown && after.locations[1].isExactly(r0) &&
+                         after.resources[r0].isOnly(OwnState::Released),
+                     "Pointee overwrite: the call resets p and leaves q naming the released "
+                     "resource");
+            const auto verdictAt = [](const OwnershipFacts& f, std::uint32_t id)
+            {
+                for (const ReleaseVerdict& v : judgeReleases(f, solve(f, entryOf(f))))
+                {
+                    if (v.instructionIndex == id)
+                        return std::optional<Outcome>(v.outcome);
+                }
+                return std::optional<Outcome>();
+            };
+            const OwnershipFacts certain = caller(true, true);
+            r.expect(verdictAt(certain, 2) == Outcome::Checked,
+                     "Pointee overwrite: free(p) after the reset frees nothing");
+            r.expect(verdictAt(certain, 3) == Outcome::Detected,
+                     "Pointee overwrite: free(q) is still a double release");
+            r.expect(verdictAt(caller(false, true), 2) == Outcome::Detected,
+                     "Pointee overwrite: a call that may stop before the reset only adds null");
+        }
+        return r.failures == 0;
+    }
+
 } // namespace
 
 int main(int, char**)
@@ -1592,6 +1695,7 @@ int main(int, char**)
     (void)testJointSummaries(report);
     (void)testJointSummaryWork(report);
     (void)testSummaryFixpoint(report);
+    (void)testPointeeOverwrites(report);
     if (report.failures == 0)
     {
         std::cout << "All ownership engine unit tests passed.\n";
