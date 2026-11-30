@@ -1,0 +1,157 @@
+# SPDX-License-Identifier: Apache-2.0
+# Experimental, for the experiment/self-analysis-jobs branch only, not for main: tells what
+# --jobs=1 on each analyzer of the CI self-analysis does to its time and to its memory, on one
+# runner. scripts/ci/run_code_analysis.py runs one analyzer per processor at once, without --jobs.
+# With #272, each of them then loads two inputs at once, where main loads one. --jobs=1 brings the
+# loading back to one input, and also puts the cross-TU summaries of each analyzer on one thread.
+# Two analyzers that build coretrace-compiler v0.13.0 are built as the CI builds them, pass their
+# tests, then run the Self-analysis step of ci.yml in turn, on main's sources, each run in a cgroup
+# of 4 CPUs and 6 GiB:
+#   main     main with the compiler of #272 and nothing else of it: one input loads at a time
+#   main-j1  the same analyzer, with --analyzer-arg=--jobs=1
+#   272      #272 at its head: two inputs load at once in each analyzer
+#   272-j1   the same analyzer, with --analyzer-arg=--jobs=1
+name: Measure self-analysis jobs
+
+on:
+  push:
+    branches: [experiment/self-analysis-jobs]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: measure-self-analysis
+  cancel-in-progress: true
+
+env:
+  MAIN_SHA: 588e8008df1bc6f125943b4c86262e08a8a3efde
+  PR272_SHA: 3445f89527e6bfe6f2fd3afb5163244717b9af78
+  # The source trees of the two analyzers, computed before the run.
+  MAIN_TREE: 5b38a744c5f23ca359362c9b4ceeec6f5df1ff97
+  TREE_272: 7d19c5c7256d92a5e452a8fc8088f24860dcaf60
+  M: /work/scripts/scripts/bench/self-analysis-jobs
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  measure:
+    name: The self-analysis with and without --jobs=1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        # main's commit and the head of #272 are needed next to the branch's.
+        fetch-depth: 0
+
+    # As ci.yml does on Linux, without ccache: every build here is a cold one.
+    - name: Install dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y build-essential cmake python3 \
+          ninja-build lld libz3-dev pkg-config
+        wget -O - https://apt.llvm.org/llvm-snapshot.gpg.key | sudo apt-key add -
+        UBUNTU_CODENAME=$(lsb_release -cs)
+        sudo apt-add-repository "deb http://apt.llvm.org/${UBUNTU_CODENAME}/ llvm-toolchain-${UBUNTU_CODENAME}-20 main"
+        sudo apt-get update
+        sudo apt-get install -y llvm-20 llvm-20-dev clang-20 libclang-20-dev
+
+    - name: Lay out the two source trees
+      run: |
+        sudo mkdir -p /work
+        sudo chown "$(id -u):$(id -g)" /work
+        mkdir -p /work/out
+        git worktree add --detach /work/scripts HEAD
+        git worktree add --detach /work/main "$MAIN_SHA"
+        git worktree add --detach /work/272 "$PR272_SHA"
+        # The file of #272 differs from main's by the pinned commit and by nothing else.
+        git -C /work/main checkout "$PR272_SHA" -- cmake/compiler/coretrace-compiler.cmake
+        test "$(git -C /work/main diff --cached --numstat | tr '\t' ' ')" = \
+          "1 1 cmake/compiler/coretrace-compiler.cmake"
+        # Nothing is committed: each index holds the tree checked before the run.
+        test "$(git -C /work/main write-tree)" = "$MAIN_TREE"
+        test "$(git -C /work/272 write-tree)" = "$TREE_272"
+        # Every run uses main's script, model and sources: #272 changes neither of the first two.
+        cmp /work/main/scripts/ci/run_code_analysis.py /work/272/scripts/ci/run_code_analysis.py
+        cmp /work/main/models/resource-lifetime/generic.txt \
+          /work/272/models/resource-lifetime/generic.txt
+        {
+          echo "main  $MAIN_SHA with the compiler of $PR272_SHA, tree $MAIN_TREE"
+          echo "272   $PR272_SHA, tree $TREE_272"
+          for variant in main 272; do
+            echo "$variant $(grep -m1 GIT_TAG "/work/$variant/cmake/compiler/coretrace-compiler.cmake")"
+          done
+          echo "scripts $(git rev-parse HEAD)"
+          lscpu | grep -E '^ *(Model name|CPU\(s\)):'
+          free -m | sed -n 2p
+          uname -r
+          ldd --version | head -1
+          c++ --version | head -1
+        } | tee /work/out/machine.txt
+
+    - name: Check the limits
+      run: |
+        limits=$("$M/limited.sh" sh -c '
+          cgroup="/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)"
+          echo "$(nproc) CPUs, memory.max $(cat "$cgroup/memory.max"), memory.swap.max $(cat "$cgroup/memory.swap.max"), as $(id -un)"')
+        echo "$limits" | tee /work/out/limits.txt
+        test "$limits" = "4 CPUs, memory.max 6442450944, memory.swap.max 0, as $(id -un)"
+
+    - name: Build main with the compiler v0.13.0
+      run: bash "$M/build.sh" main
+
+    - name: Test main with the compiler v0.13.0
+      timeout-minutes: 20
+      run: |
+        "$M/limited.sh" bash "$M/test.sh" main 2>&1 | tee /work/out/test-main.log
+
+    # Not a measure: one cold and one warm run that check the measuring script, kept apart from
+    # the results.
+    - name: Check the measuring script
+      timeout-minutes: 15
+      run: |
+        python3 "$M/measure.py" --out /work/out/script-check --reps 1 --deadline-min 10 \
+          --variant main=/work/main/build/stack_usage_analyzer
+
+    - name: Build 272
+      run: bash "$M/build.sh" 272
+
+    - name: Test 272
+      timeout-minutes: 20
+      run: |
+        "$M/limited.sh" bash "$M/test.sh" 272 2>&1 | tee /work/out/test-272.log
+
+    # The variants rotate from one repetition to the next (measure.py): in 4 repetitions, each one
+    # runs once in each place. Past the deadline, the script stops before the next variant and
+    # keeps the runs made.
+    - name: Measure
+      timeout-minutes: 90
+      run: |
+        python3 "$M/measure.py" --out /work/out --reps 4 --deadline-min 75 \
+          --variant main=/work/main/build/stack_usage_analyzer \
+          --variant main-j1=/work/main/build/stack_usage_analyzer,--jobs=1 \
+          --variant 272=/work/272/build/stack_usage_analyzer \
+          --variant 272-j1=/work/272/build/stack_usage_analyzer,--jobs=1 \
+          | tee /work/out/measure.log
+
+    - name: Summary
+      if: always()
+      run: |
+        {
+          echo '### The self-analysis with and without --jobs=1'
+          echo '```'
+          cat /work/out/machine.txt /work/out/limits.txt 2>/dev/null || true
+          sed -n '/^medians/,$p' /work/out/measure.log 2>/dev/null || true
+          echo '```'
+        } >> "$GITHUB_STEP_SUMMARY"
+
+    - name: Keep the results
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: measure-self-analysis
+        path: /work/out
+        retention-days: 90
