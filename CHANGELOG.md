@@ -4,6 +4,12 @@ Notable changes are grouped by release. See [all releases](https://github.com/Co
 
 ## Unreleased
 
+- `scripts/ci/run_code_analysis.py` gives `--jobs=1` to each analyzer when it runs one on every
+  processor, as it does by default. Each of them used to choose its own number of threads, as if
+  it had every processor to itself. A `--jobs` or a `--config` passed through `--analyzer-arg`
+  keeps the caller's choice, and fewer analyzers than processors still choose for themselves. On
+  this repository's self-analysis, with 4 processors, `--jobs=1` changed the time of the run by
+  less than 2 % and lowered its memory peak by 4 to 7 %.
 - `ResourceLifetime.DoubleRelease` is decided release by release by the ownership engine where
   it can. A release of a pointer that holds only NULL or a resource still owned no longer gets a
   report: a release on each branch of an `if`/`else` or `switch`, in a `catch` that returns,
