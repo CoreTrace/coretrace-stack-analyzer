@@ -59,6 +59,11 @@ python3 scripts/ci/run_code_analysis.py \
   --sarif-out artifacts/stack-usage.sarif
 ```
 
+The adapter splits the inputs between one analyzer per processor (`ANALYZER_JOBS=<n>` sets
+another count) and runs them at once. With an analyzer on every processor, each one runs with
+`--jobs=1`. To choose otherwise, pass `--analyzer-arg=--jobs=<N>`, or a configuration file with
+`--analyzer-arg=--config=<path>`.
+
 GitHub Actions consumer example is available at:
 - `docs/ci/github-actions-consumer.yml`
 - `docs/ci/github-actions-module-consumer.yml` (consume this repo directly via `uses:`)
