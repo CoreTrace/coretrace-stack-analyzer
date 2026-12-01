@@ -5440,8 +5440,8 @@ def check_ci_script_sarif_chunks() -> bool:
 
 def check_ci_script_analyzer_jobs() -> bool:
     """
-    run_code_analysis.py runs its analyzers at once, by default one per processor. Left to
-    itself, each of them counts on every processor for its own threads. When every processor
+    run_code_analysis.py runs its analyzers at once, by default at most one per processor. Left
+    to itself, each of them counts on every processor for its own threads. When every processor
     already has its analyzer, the script must give each analyzer --jobs=1, unless the caller
     chooses through --jobs or through a configuration file, which may set jobs. Fewer analyzers
     than processors keep their own choice, and so does a single analyzer. A stand-in analyzer
