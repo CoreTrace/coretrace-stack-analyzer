@@ -1,0 +1,131 @@
+# SPDX-License-Identifier: Apache-2.0
+# Experimental, for the experiment/217-callback-compare branch only, not for main: compares the
+# reports of main's analyzer and of the analyzer of fix/const-param-callback-signature (#217), on
+# one runner and on the same inputs. Both are built as the CI builds them. Then:
+#   - the checks that the fix adds run with main's analyzer, where they must fail, and with the
+#     fix's, where they must pass; the fixture of takes_void(), unchanged, must pass with both;
+#   - each fixture of the fix's tree, main's and the new ones, is analyzed alone by both;
+#   - main's sources are analyzed as the Self-analysis step of ci.yml does, by both.
+# The diagnostics that only one of the two reports are listed and kept.
+name: Compare const-parameter reports
+
+on:
+  push:
+    branches: [experiment/217-callback-compare]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compare-217
+  cancel-in-progress: true
+
+env:
+  MAIN_SHA: 0372f35bf2cdef9117c57c04ab4d5f3ebf608207
+  FIX_SHA: 8815bb4c1b13ee810f75920e4c7192ff6d7ad597
+  M: /work/scripts/scripts/bench/compare-217
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  compare:
+    name: main and the fix on the same inputs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        # main's commit and the fix's are needed next to the branch's.
+        fetch-depth: 0
+
+    # As ci.yml does on Linux, without ccache: every build here is a cold one.
+    - name: Install dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y build-essential cmake python3 \
+          ninja-build lld libz3-dev pkg-config
+        wget -O - https://apt.llvm.org/llvm-snapshot.gpg.key | sudo apt-key add -
+        UBUNTU_CODENAME=$(lsb_release -cs)
+        sudo apt-add-repository "deb http://apt.llvm.org/${UBUNTU_CODENAME}/ llvm-toolchain-${UBUNTU_CODENAME}-20 main"
+        sudo apt-get update
+        sudo apt-get install -y llvm-20 llvm-20-dev clang-20 libclang-20-dev
+
+    - name: Lay out the two source trees
+      run: |
+        sudo mkdir -p /work
+        sudo chown "$(id -u):$(id -g)" /work
+        mkdir -p /work/out
+        git worktree add --detach /work/scripts HEAD
+        git worktree add --detach /work/main "$MAIN_SHA"
+        git worktree add --detach /work/fix "$FIX_SHA"
+        # The fix is main and its own commits, nothing else.
+        test "$(git merge-base "$MAIN_SHA" "$FIX_SHA")" = "$MAIN_SHA"
+        {
+          echo "main  $MAIN_SHA"
+          echo "fix   $FIX_SHA"
+          git diff --stat "$MAIN_SHA" "$FIX_SHA"
+          echo "scripts $(git rev-parse HEAD)"
+          lscpu | grep -E '^ *(Model name|CPU\(s\)):'
+          uname -r
+          c++ --version | head -1
+        } | tee /work/out/machine.txt
+
+    - name: Build main
+      run: bash "$M/build.sh" main
+
+    - name: Build the fix
+      run: bash "$M/build.sh" fix
+
+    - name: The new checks with main's analyzer (must fail)
+      timeout-minutes: 10
+      run: |
+        python3 -u "$M/red_green.py" /work/main/build/stack_usage_analyzer fail \
+          2>&1 | tee /work/out/new-checks-main.log
+
+    - name: The new checks with the fix's analyzer (must pass)
+      timeout-minutes: 10
+      run: |
+        python3 -u "$M/red_green.py" /work/fix/build/stack_usage_analyzer pass \
+          2>&1 | tee /work/out/new-checks-fix.log
+
+    - name: Compare on every fixture
+      if: ${{ !cancelled() }}
+      timeout-minutes: 30
+      run: |
+        python3 -u "$M/compare.py" --out /work/out \
+          --a main=/work/main/build/stack_usage_analyzer \
+          --b fix=/work/fix/build/stack_usage_analyzer \
+          fixtures /work/fix | tee /work/out/fixtures.log
+
+    - name: Compare on main's sources
+      if: ${{ !cancelled() }}
+      timeout-minutes: 15
+      run: |
+        python3 -u "$M/compare.py" --out /work/out \
+          --a main=/work/main/build/stack_usage_analyzer \
+          --b fix=/work/fix/build/stack_usage_analyzer \
+          project /work/main | tee /work/out/project.log
+
+    - name: Summary
+      if: always()
+      run: |
+        {
+          echo '### main and the fix on the same inputs'
+          echo '```'
+          cat /work/out/machine.txt 2>/dev/null || true
+          grep -hE '^with |passes$|FAILS$|^as expected' /work/out/new-checks-main.log /work/out/new-checks-fix.log 2>/dev/null || true
+          for mode in fixtures project; do
+            sed -n "/^${mode}: /,\$p" "/work/out/${mode}.log" 2>/dev/null || true
+          done
+          echo '```'
+        } >> "$GITHUB_STEP_SUMMARY"
+
+    - name: Keep the results
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: compare-217
+        path: /work/out
+        retention-days: 90
