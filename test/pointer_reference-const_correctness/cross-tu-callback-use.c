@@ -8,5 +8,7 @@ int for_each_value(int (*visit)(int*), int* values, int count);
 
 int visit_values(int* values, int count)
 {
-    return for_each_value(on_value, values, count) + only_called(values);
+    if (only_called(values))
+        return 0;
+    return for_each_value(on_value, values, count);
 }

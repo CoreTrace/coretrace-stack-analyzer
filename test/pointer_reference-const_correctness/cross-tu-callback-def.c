@@ -10,5 +10,5 @@ int on_value(int* value)
 
 int only_called(int* value)
 {
-    return *value + 1;
+    return *value == 0;
 }
