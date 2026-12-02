@@ -2962,6 +2962,27 @@ def check_const_param_contract_message_across_files() -> bool:
     print()
     return True
 
+def check_const_param_callback_cross_tu() -> bool:
+    """
+    #217: a function that another file uses as a callback has the parameter types of the pointer
+    to function it is given to, whatever the sort order: const is not suggested for them. Alone,
+    its file says nothing of that use and the suggestion is made. A function that the other file
+    only calls keeps the suggestion.
+    """
+    return _check_cross_tu_rule(
+        "const parameters of a function used as a callback in another file",
+        "pointer_reference-const_correctness",
+        "cross-tu-callback-",
+        "ConstParameterNotModified.Pointer",
+        [
+            ("def alone", ["def.c"], ["on_value", "only_called"]),
+            ("use alone", ["use.c"], []),
+            ("def and use", ["def.c", "use.c"], ["only_called"]),
+        ],
+        [("use sorted first", ["use.c", "def.c"], ["only_called"])],
+    )
+
+
 def check_duplicate_if_cross_tu() -> bool:
     """
     #157: a function defined in another file is deterministic when every definition of it is, as
@@ -6086,6 +6107,7 @@ def main() -> int:
         check_uninitialized_cross_tu_no_effect,
         check_const_param_cross_tu,
         check_const_param_contract_message_across_files,
+        check_const_param_callback_cross_tu,
         check_duplicate_if_cross_tu,
         check_global_read_before_write_identity_across_files,
         check_global_read_before_write_order,
