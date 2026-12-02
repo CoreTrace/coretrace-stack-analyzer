@@ -748,9 +748,15 @@ namespace ctrace::stack::analysis
 
         // A function used as a callback is called through a pointer to function, and the type of
         // that pointer sets the types of its parameters: const cannot be added to them (#217).
-        static bool signatureSetByCallbackUse(const llvm::Function& F)
+        static bool signatureSetByCallbackUse(const llvm::Function& F,
+                                              const ConstPointeeParamIndex* otherModules)
         {
-            return !isVirtual(F) && (addressIsGivenAway(F) || calledFromGeneratedCallback(F));
+            if (isVirtual(F))
+                return false;
+            if (addressIsGivenAway(F) || calledFromGeneratedCallback(F))
+                return true;
+            return otherModules && !F.hasLocalLinkage() &&
+                   otherModules->callbacks.contains(linkerSymbolName(F));
         }
 
         static void analyzeConstParamsInFunction(llvm::Function& F,
@@ -763,7 +769,7 @@ namespace ctrace::stack::analysis
                 return;
             if (isLikelyCppDestructor(F))
                 return;
-            if (signatureSetByCallbackUse(F))
+            if (signatureSetByCallbackUse(F, otherModules))
                 return;
 
             for (Argument& Arg : F.args())
@@ -843,6 +849,12 @@ namespace ctrace::stack::analysis
             for (unsigned i = 0; declaresParams && i < F.arg_size(); ++i)
                 params[i] = calleeParamIsReadOnly(&F, i);
             index.functions[linkerSymbolName(F)] = std::move(params);
+        }
+        // A module may give away the address of a function that another one defines.
+        for (const llvm::Function& F : mod)
+        {
+            if (!F.hasLocalLinkage() && addressIsGivenAway(F))
+                index.callbacks.insert(linkerSymbolName(F));
         }
         return index;
     }
