@@ -5574,6 +5574,94 @@ def check_ci_script_sarif_chunks() -> bool:
     return ok
 
 
+def check_ci_script_analyzer_jobs() -> bool:
+    """
+    run_code_analysis.py runs its analyzers at once, by default at most one per processor. Left
+    to itself, each of them counts on every processor for its own threads. When every processor
+    already has its analyzer, the script must give each analyzer --jobs=1, unless the caller
+    chooses through --jobs or through a configuration file, which may set jobs. Fewer analyzers
+    than processors keep their own choice, and so does a single analyzer. A stand-in analyzer
+    then writes down the --jobs arguments that a run of the script gives it.
+    """
+    print("=== Testing CI script analyzer jobs ===")
+    spec = importlib.util.spec_from_file_location("run_code_analysis", CI_SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    analyzer_jobs_args = getattr(module, "analyzer_jobs_args", None)
+    if analyzer_jobs_args is None:
+        print(f"  ❌ {CI_SCRIPT.name} has no analyzer_jobs_args")
+        print()
+        return False
+
+    ok = True
+    model = "--resource-model=generic.txt"
+    # (arguments from the caller, analyzers at once, processors), then what each analyzer gets.
+    rule_cases = [
+        (([model], 4, 4), [model, "--jobs=1"]),
+        (([model], 4, 2), [model, "--jobs=1"]),
+        (([model], 2, 4), [model]),
+        (([model], 1, 4), [model]),
+        (([model], 1, 1), [model]),
+        ((["--jobs=3"], 4, 4), ["--jobs=3"]),
+        ((["--jobs", "3"], 4, 4), ["--jobs", "3"]),
+        ((["--config=analyzer.cfg"], 4, 4), ["--config=analyzer.cfg"]),
+        ((["--config", "analyzer.cfg"], 4, 4), ["--config", "analyzer.cfg"]),
+    ]
+    for arguments, expected in rule_cases:
+        given = analyzer_jobs_args(*arguments)
+        if given != expected:
+            print(f"  ❌ analyzer_jobs_args{arguments} gives {given}, expected {expected}")
+            ok = False
+
+    stand_in = textwrap.dedent(
+        """\
+        #!/usr/bin/env python3
+        import json, os, sys
+        from pathlib import Path
+
+        jobs = [a for a in sys.argv[1:] if a == "--jobs" or a.startswith("--jobs=")]
+        Path(__file__).with_name(f"jobs-{os.getpid()}.json").write_text(json.dumps(jobs))
+        print(json.dumps({"diagnostics": []}))
+        """
+    )
+    # One analyzer per input, and at least as many as this machine has processors.
+    analyzers = max(2, os.cpu_count() or 1)
+    with tempfile.TemporaryDirectory() as tmp:
+        analyzer = Path(tmp) / "stand-in-analyzer"
+        analyzer.write_text(stand_in)
+        analyzer.chmod(0o755)
+        inputs = []
+        for i in range(analyzers):
+            path = Path(tmp) / f"unit_{i}.c"
+            path.write_text("int f(void) { return 0; }\n")
+            inputs.append(str(path))
+
+        def jobs_given(*analyzer_args: str) -> Optional[list]:
+            """The --jobs arguments of each analyzer the script ran, or None when it failed."""
+            for seen in Path(tmp).glob("jobs-*.json"):
+                seen.unlink()
+            args = ["--analyzer", str(analyzer), "--fail-on", "none",
+                    *[f"--analyzer-arg={arg}" for arg in analyzer_args], *inputs]
+            result = _run_ci_script(args, jobs=analyzers)
+            if result.returncode != 0:
+                print((result.stdout or "") + (result.stderr or ""))
+                return None
+            return sorted(json.loads(seen.read_text()) for seen in Path(tmp).glob("jobs-*.json"))
+
+        run_cases = [
+            ("an analyzer on every processor", jobs_given(), [["--jobs=1"]] * analyzers),
+            ("the same, --jobs=3 from the caller", jobs_given("--jobs=3"), [["--jobs=3"]] * analyzers),
+        ]
+        for what, given, expected in run_cases:
+            if given != expected:
+                print(f"  ❌ {what}: the analyzers got {given}, expected {expected}")
+                ok = False
+    if ok:
+        print("  ✅ CI script analyzer jobs OK")
+    print()
+    return ok
+
+
 COMMIT_CHECKER = Path(__file__).resolve().parent / "scripts" / "ci" / "commit_checker.py"
 COMMIT_CHECK_WORKFLOW = Path(__file__).resolve().parent / ".github" / "workflows" / "commit-check.yml"
 
@@ -6167,6 +6255,7 @@ def main() -> int:
         check_ci_script_sarif_merge,
         check_ci_script_sarif_rule_join,
         check_ci_script_sarif_chunks,
+        check_ci_script_analyzer_jobs,
         check_ci_commit_checker_range,
     ]
     # Env-mutating check — must run outside the parallel pool.
