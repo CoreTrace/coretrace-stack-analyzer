@@ -31,7 +31,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--json-out", help="Write analyzer JSON output to this file.")
     parser.add_argument("--sarif-out", help="Write analyzer SARIF output to this file.")
     parser.add_argument("--fail-on", choices=("none", "error", "warning"), default="error")
-    parser.add_argument("--analyzer-arg", action="append", default=[], help="Repeatable.")
+    parser.add_argument(
+        "--analyzer-arg",
+        action="append",
+        default=[],
+        help=(
+            "Repeatable. With an analyzer on every processor, each one gets --jobs=1 unless "
+            "--jobs or --config is given here."
+        ),
+    )
     parser.add_argument("--base-dir", help="Passed through to analyzer.")
 
     parser.add_argument("--inputs-from-git", action="store_true")
@@ -317,6 +325,19 @@ def analyzer_cmd(
     return cmd
 
 
+def analyzer_jobs_args(analyzer_args: list[str], analyzers: int, processors: int) -> list[str]:
+    """
+    The arguments of each of @analyzers analyzers that run at once on @processors processors.
+    When every processor already has its analyzer, each one gets --jobs=1: left to itself, an
+    analyzer counts on every processor for its own threads. What the caller chooses is kept,
+    through --jobs or through a configuration file, which may set jobs.
+    """
+    caller_chooses = any(arg.split("=", 1)[0] in ("--jobs", "--config") for arg in analyzer_args)
+    if analyzers > 1 and analyzers >= processors and not caller_chooses:
+        return [*analyzer_args, "--jobs=1"]
+    return analyzer_args
+
+
 def join_rule_properties(rule: dict, other: dict) -> None:
     """Give @rule the tags of @other it lacks, and the higher security-severity of the two."""
     if not other:
@@ -427,7 +448,8 @@ def main() -> int:
     jobs = int(os.environ.get("ANALYZER_JOBS", os.cpu_count() or 1))
     chunk_size = max(1, math.ceil(len(selected_inputs) / jobs))
     chunks = [selected_inputs[i:i + chunk_size] for i in range(0, len(selected_inputs), chunk_size)]
-    
+    analyzer_args = analyzer_jobs_args(args.analyzer_arg, len(chunks), os.cpu_count() or 1)
+
     print(f"Running analyzer on {len(selected_inputs)} file(s) across {len(chunks)} job(s).")
     
     def run_chunk(i, chunk):
@@ -439,7 +461,7 @@ def main() -> int:
             fmt="json",
             compdb_path=compdb_path,
             base_dir=args.base_dir,
-            extra_args=args.analyzer_arg,
+            extra_args=analyzer_args,
             sarif_out=chunk_sarif,
         )
         run = subprocess.run(cmd, check=False, capture_output=True, text=True)
