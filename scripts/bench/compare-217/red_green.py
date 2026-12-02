@@ -5,8 +5,8 @@
 Usage: red_green.py ANALYZER fail|pass
 
 The fixtures and run_test.py are those of /work/fix. With main's analyzer the three new checks
-must fail, with the fix's they must pass; the fixture of takes_void(), which the fix does not
-change, must pass with both. Exits 0 when that holds.
+must fail, with the fix's they must pass. The fixture of takes_void(), which the fix does not
+change, and the fixture of a virtual function must pass with both. Exits 0 when that holds.
 """
 import importlib.util
 import os
@@ -38,7 +38,10 @@ def main():
         "callback-lambda.cpp": fixture("callback-lambda.cpp"),
         "check_const_param_callback_cross_tu": run_test.check_const_param_callback_cross_tu(),
     }
-    kept = {"advanced-cases.c (takes_void)": fixture("advanced-cases.c")}
+    kept = {
+        "advanced-cases.c (takes_void)": fixture("advanced-cases.c"),
+        "callback-virtual-function.cpp": fixture("callback-virtual-function.cpp"),
+    }
 
     print("with %s:" % analyzer)
     for name, ok in {**new, **kept}.items():
