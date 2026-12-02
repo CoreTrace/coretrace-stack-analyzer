@@ -720,11 +720,37 @@ namespace ctrace::stack::analysis
                    (declaration && declaration->getVirtuality() != llvm::dwarf::DW_VIRTUALITY_none);
         }
 
+        // A lambda converted to a pointer to function: the pointer holds a function that the
+        // compiler writes in the lambda's class, and that function calls the lambda's body, @F.
+        static bool calledFromGeneratedCallback(const llvm::Function& F)
+        {
+            using namespace llvm;
+
+            const DISubprogram* subprogram = F.getSubprogram();
+            if (!subprogram)
+                return false;
+            for (const User* user : F.users())
+            {
+                const auto* call = dyn_cast<CallBase>(user);
+                if (!call || call->getCalledOperand() != &F)
+                    continue;
+                const Function* caller = call->getFunction();
+                const DISubprogram* callerSubprogram = caller->getSubprogram();
+                if (callerSubprogram && callerSubprogram->isArtificial() &&
+                    callerSubprogram->getScope() == subprogram->getScope() &&
+                    addressIsGivenAway(*caller))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         // A function used as a callback is called through a pointer to function, and the type of
         // that pointer sets the types of its parameters: const cannot be added to them (#217).
         static bool signatureSetByCallbackUse(const llvm::Function& F)
         {
-            return !isVirtual(F) && addressIsGivenAway(F);
+            return !isVirtual(F) && (addressIsGivenAway(F) || calledFromGeneratedCallback(F));
         }
 
         static void analyzeConstParamsInFunction(llvm::Function& F,
