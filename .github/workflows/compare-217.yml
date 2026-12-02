@@ -22,7 +22,7 @@ concurrency:
 
 env:
   MAIN_SHA: 0372f35bf2cdef9117c57c04ab4d5f3ebf608207
-  FIX_SHA: 8815bb4c1b13ee810f75920e4c7192ff6d7ad597
+  FIX_SHA: 6273ad6dd76eba0b22aa8961b007a954a197e7e0
   M: /work/scripts/scripts/bench/compare-217
 
 defaults:
