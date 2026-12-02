@@ -34,11 +34,11 @@ int sum_values(int* values, int count)
 }
 
 // at line 42, column 0
-// [ !Info! ] ConstParameterNotModified.Pointer: parameter 'read' in function 'double_value(int)::$_0::operator()(int*) const' is never used to modify the pointed object
+// [ !Info! ] ConstParameterNotModified.Pointer: parameter 'read' in function 'value_is_zero(int)::$_0::operator()(int*) const' is never used to modify the pointed object
 //          ↳ current type: int *read
 //          ↳ suggested type: const int *read
-int double_value(int number)
+int value_is_zero(int number)
 {
-    auto twice = [](int* read) { return *read * 2; };
-    return twice(&number);
+    auto is_zero = [](int* read) { return *read == 0; };
+    return is_zero(&number);
 }
