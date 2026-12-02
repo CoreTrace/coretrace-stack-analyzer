@@ -670,39 +670,45 @@ namespace ctrace::stack::analysis
             return false;
         }
 
-        // Whether the address of a function goes where it can be called from later: to a call as
-        // an argument, into memory, out of a function, or into the initializer of a variable.
-        // @value is the function, or a constant that holds its address.
-        static bool addressIsGivenAway(const llvm::Constant& value)
+        // Whether the address of @F goes where it can be called from later: to a call as an
+        // argument, into memory, out of a function, or into the initializer of a variable. A
+        // constant that holds the address is followed to its own users.
+        static bool addressIsGivenAway(const llvm::Function& F)
         {
             using namespace llvm;
 
-            for (const Use& use : value.uses())
+            SmallVector<const Constant*, 8> holders{&F};
+            SmallPtrSet<const Constant*, 8> seen{&F};
+            while (!holders.empty())
             {
-                const User* user = use.getUser();
-                if (const auto* instruction = dyn_cast<Instruction>(user))
+                const Constant* holder = holders.pop_back_val();
+                for (const Use& use : holder->uses())
                 {
-                    const auto* call = dyn_cast<CallBase>(instruction);
-                    if ((call && call->isCallee(&use)) || isa<CmpInst>(instruction))
+                    const User* user = use.getUser();
+                    if (const auto* instruction = dyn_cast<Instruction>(user))
+                    {
+                        const auto* call = dyn_cast<CallBase>(instruction);
+                        if ((call && call->isCallee(&use)) || isa<CmpInst>(instruction))
+                            continue;
+                        return true;
+                    }
+                    if (const auto* variable = dyn_cast<GlobalVariable>(user))
+                    {
+                        // llvm.used and its like list functions: nothing calls them from there.
+                        if (!variable->getName().starts_with("llvm."))
+                            return true;
                         continue;
-                    return true;
-                }
-                if (const auto* variable = dyn_cast<GlobalVariable>(user))
-                {
-                    // llvm.used and its like list functions: nothing calls them from there.
-                    if (!variable->getName().starts_with("llvm."))
-                        return true;
-                    continue;
-                }
-                // An alias is another name of the function, a function holds the address of its
-                // personality routine, and the address of a label names its function: none is a
-                // pointer to call the function through.
-                if (isa<GlobalValue>(user) || isa<BlockAddress>(user))
-                    continue;
-                if (const auto* holder = dyn_cast<Constant>(user))
-                {
-                    if (addressIsGivenAway(*holder))
-                        return true;
+                    }
+                    // An alias is another name of the function, a function holds the address of
+                    // its personality routine, and the address of a label names its function:
+                    // none is a pointer to call the function through.
+                    if (isa<GlobalValue>(user) || isa<BlockAddress>(user))
+                        continue;
+                    if (const auto* constant = dyn_cast<Constant>(user))
+                    {
+                        if (seen.insert(constant).second)
+                            holders.push_back(constant);
+                    }
                 }
             }
             return false;
