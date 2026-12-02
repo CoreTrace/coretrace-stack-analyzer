@@ -670,6 +670,63 @@ namespace ctrace::stack::analysis
             return false;
         }
 
+        // Whether the address of a function goes where it can be called from later: to a call as
+        // an argument, into memory, out of a function, or into the initializer of a variable.
+        // @value is the function, or a constant that holds its address.
+        static bool addressIsGivenAway(const llvm::Constant& value)
+        {
+            using namespace llvm;
+
+            for (const Use& use : value.uses())
+            {
+                const User* user = use.getUser();
+                if (const auto* instruction = dyn_cast<Instruction>(user))
+                {
+                    const auto* call = dyn_cast<CallBase>(instruction);
+                    if ((call && call->isCallee(&use)) || isa<CmpInst>(instruction))
+                        continue;
+                    return true;
+                }
+                if (const auto* variable = dyn_cast<GlobalVariable>(user))
+                {
+                    // llvm.used and its like list functions: nothing calls them from there.
+                    if (!variable->getName().starts_with("llvm."))
+                        return true;
+                    continue;
+                }
+                // An alias is another name of the function, a function holds the address of its
+                // personality routine, and the address of a label names its function: none is a
+                // pointer to call the function through.
+                if (isa<GlobalValue>(user) || isa<BlockAddress>(user))
+                    continue;
+                if (const auto* holder = dyn_cast<Constant>(user))
+                {
+                    if (addressIsGivenAway(*holder))
+                        return true;
+                }
+            }
+            return false;
+        }
+
+        // A virtual function is in the table of its class, where its type follows the function it
+        // overrides: that is not the use of a callback.
+        static bool isVirtual(const llvm::Function& F)
+        {
+            const llvm::DISubprogram* subprogram = F.getSubprogram();
+            if (!subprogram)
+                return false;
+            const llvm::DISubprogram* declaration = subprogram->getDeclaration();
+            return subprogram->getVirtuality() != llvm::dwarf::DW_VIRTUALITY_none ||
+                   (declaration && declaration->getVirtuality() != llvm::dwarf::DW_VIRTUALITY_none);
+        }
+
+        // A function used as a callback is called through a pointer to function, and the type of
+        // that pointer sets the types of its parameters: const cannot be added to them (#217).
+        static bool signatureSetByCallbackUse(const llvm::Function& F)
+        {
+            return !isVirtual(F) && addressIsGivenAway(F);
+        }
+
         static void analyzeConstParamsInFunction(llvm::Function& F,
                                                  std::vector<ConstParamIssue>& out,
                                                  const ConstPointeeParamIndex* otherModules)
@@ -679,6 +736,8 @@ namespace ctrace::stack::analysis
             if (F.isDeclaration())
                 return;
             if (isLikelyCppDestructor(F))
+                return;
+            if (signatureSetByCallbackUse(F))
                 return;
 
             for (Argument& Arg : F.args())
