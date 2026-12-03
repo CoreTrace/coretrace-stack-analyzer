@@ -4,6 +4,13 @@ Notable changes are grouped by release. See [all releases](https://github.com/Co
 
 ## Unreleased
 
+- `ConstParameterNotModified` leaves the parameters of a function used as a callback as they
+  are (#217). Such a function is called through a pointer to function, whose type sets the types
+  of its parameters: the `const` that was suggested for them did not compile. This covers a
+  function whose address is passed to a call, stored, returned or placed in an initializer, a
+  lambda converted to a pointer to function, and, in a multi-file run, a function that another
+  file uses as a callback. A file analyzed alone still gets the suggestion for a function that
+  only another file uses as a callback.
 - `scripts/ci/run_code_analysis.py` gives `--jobs=1` to each analyzer when it runs one on every
   processor. Each of them used to choose its own number of threads, as if it had every processor
   to itself. A `--jobs` or a `--config` passed through `--analyzer-arg` keeps the caller's
