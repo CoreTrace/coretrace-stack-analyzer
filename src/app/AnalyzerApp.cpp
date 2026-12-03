@@ -1060,6 +1060,8 @@ static AppStatus analyzeWithSharedModuleLoading(const std::vector<std::string>& 
                 for (std::size_t i = 0; i < merged.size(); ++i)
                     merged[i] = merged[i] && params[i];
             }
+            // One module that uses a function as a callback is enough to set its types (#217).
+            published->callbacks.insert(index.callbacks.begin(), index.callbacks.end());
         }
         cfg.constPointeeParamIndex = std::move(published);
     }

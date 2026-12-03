@@ -5,6 +5,7 @@
 #include <functional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "analysis/ParameterDebugBinding.hpp"
@@ -34,15 +35,19 @@ namespace ctrace::stack::analysis
         std::uint64_t reservedFlags : 60 = 0;
     };
 
-    // For the functions defined in the modules analyzed together, keyed by linker symbol: whether
-    // each parameter is declared to point to const (#157).
+    // For the functions of the modules analyzed together, keyed by linker symbol.
     struct ConstPointeeParamIndex
     {
+        // Defined in one of them: whether each parameter is declared to point to const (#157).
         std::unordered_map<std::string, std::vector<bool>> functions;
+        // Used as a callback in one of them: the pointer to function that receives the address
+        // sets the types of the parameters (#217).
+        std::unordered_set<std::string> callbacks;
     };
 
     // The external definitions of mod. One that is not exact, which the linker may replace, or
-    // that is variadic, declares no parameter const.
+    // that is variadic, declares no parameter const. And the external functions whose address
+    // mod gives away, defined in mod or not.
     ConstPointeeParamIndex collectConstPointeeParams(const llvm::Module& mod);
 
     // otherModules gives the parameters of the functions that mod only declares, or is null.
