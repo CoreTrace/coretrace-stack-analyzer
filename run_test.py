@@ -2557,6 +2557,77 @@ def check_double_release_cross_tu() -> bool:
     return ok
 
 
+def check_release_and_null_cross_tu() -> bool:
+    """
+    A callee defined in another file that releases *pp and resets it leaves the caller's variable
+    null (#278): no double release or use after release is reported through that variable. The
+    other copy of the pointer still names the released object, and a callee that does not reset
+    *pp leaves it named: both double releases stay. Same result in memory and over three runs
+    sharing a summary cache. The first run builds the summaries and the third must read every one
+    back (0 module analyses); the second may rebuild them, as its IR comes from the compile cache,
+    which changes the summary keys.
+    """
+    print("=== Testing cross-TU callees that release *pp and reset it ===")
+    model = "models/resource-lifetime/generic.txt"
+    fixtures = RUN_CONFIG.test_dir / "resource-lifetime"
+    files = [
+        str(fixtures / "cross-tu-release-and-null-def.c"),
+        str(fixtures / "cross-tu-release-and-null-use.c"),
+    ]
+    reported = ((38, "original"), (45, "kept"))
+    expected = [
+        f"at line {line}, column 5\n\t[!!!Error] potential double release: 'HeapAlloc' handle '{handle}'"
+        for line, handle in reported
+    ]
+    reset = ("twice", "freed", "checked")
+
+    def as_expected(output: str) -> bool:
+        return (
+            output.count("potential double release") == len(expected)
+            and all(text in output for text in expected)
+            and "potential use-after-release" not in output
+            and not any(f"handle '{handle}'" in output for handle in reset)
+        )
+
+    ok = True
+    with tempfile.TemporaryDirectory(prefix="ct_release_and_null_cross_tu_") as tmp:
+        tmpdir = Path(tmp)
+        common = [
+            f"--resource-model={model}",
+            "--warnings-only",
+            f"--compile-ir-cache-dir={tmpdir / 'compile-ir-cache'}",
+        ]
+        runs = [("memory only", files + common + ["--resource-summary-cache-memory-only"])]
+        cache = tmpdir / "summaries"
+        for run in ("first", "second", "third"):
+            runs.append(
+                (f"cache ({run})", files + common + ["--timing", f"--resource-summary-cache-dir={cache}"])
+            )
+        analyses = {}
+        for label, args in runs:
+            result = run_analyzer_uncached(args)
+            output = result.stdout or ""
+            if result.returncode != 0 or not as_expected(output):
+                print(f"  ❌ {label}: expected exactly the double releases of lines 38 and 45")
+                print(output + (result.stderr or ""))
+                ok = False
+            built = re.search(
+                r"Cross-TU resource summary build done in \d+ ms \(\d+ SCCs, (\d+) module analyses\)",
+                result.stderr or "",
+            )
+            analyses[label] = int(built.group(1)) if built else None
+        first, third = analyses["cache (first)"], analyses["cache (third)"]
+        if not first or third != 0:
+            print(
+                f"  ❌ summary cache: {first} module analyses on the first run, {third} on the third;"
+                " expected some, then 0 (every summary read back)"
+            )
+            ok = False
+    if ok:
+        print("  ✅ Cross-TU release and reset OK\n")
+    return ok
+
+
 def check_ownership_wrapper_metadata() -> bool:
     """Wrappers preserve uncertainty and conditional acquisitions, including cached summaries."""
     print("=== Testing ownership wrapper metadata ===")
@@ -2615,7 +2686,7 @@ def check_ownership_wrapper_metadata() -> bool:
         if checked_output(inputs) != first:
             return fail_check("obsolete summaries changed the wrapper diagnostics")
         # Intermediate fixpoint keys need not be reused; active keys must be rewritten.
-        if not any(json.loads(path.read_text())["schema"] == "resource-summary-cache-v6" for path in cache_files):
+        if not any(json.loads(path.read_text())["schema"] == "resource-summary-cache-v7" for path in cache_files):
             return fail_check("obsolete ownership summaries were not rebuilt")
     print("  ✅ ownership wrapper metadata preserved locally, across TUs and in the cache\n")
     return True
@@ -6102,6 +6173,7 @@ def main() -> int:
         check_resource_model_across_compile_directories,
         check_ownership_cross_tu,
         check_double_release_cross_tu,
+        check_release_and_null_cross_tu,
         check_ownership_wrapper_metadata,
         check_uninitialized_cross_tu,
         check_uninitialized_cross_tu_no_effect,
