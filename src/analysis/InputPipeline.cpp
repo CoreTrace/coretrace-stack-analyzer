@@ -673,6 +673,13 @@ namespace ctrace::stack::analysis
                 std::filesystem::path baseName = std::filesystem::path(inputPath).filename();
                 std::string outName = baseName.empty() ? "module" : baseName.string();
                 outPath = dumpPath / (outName + ".ll");
+                // An input whose file name another input has too was given a file of its own.
+                if (config.dumpIRNames)
+                {
+                    const auto own = config.dumpIRNames->find(inputPath);
+                    if (own != config.dumpIRNames->end())
+                        outPath = dumpPath / own->second;
+                }
             }
             else
             {
