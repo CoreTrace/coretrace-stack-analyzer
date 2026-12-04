@@ -92,6 +92,10 @@ Notable changes are grouped by release. See [all releases](https://github.com/Co
   Under glibc, the memory the compilations freed is given back to the system once the inputs are
   loaded. coretrace-compiler is updated to v0.13.0, which gives each compilation a working
   directory of its own.
+- `--dump-ir` into a directory gives a file of its own to each of the inputs whose names are
+  one file there: `a/unit.c` and `b/unit.c` are each written to `unit.c.<suffix>.ll`, the
+  suffix coming from their path, whatever their order. They shared `unit.c.ll`, which the last
+  one loaded took. The other inputs keep `<file name>.ll`.
 
 ## v0.22.0
 
