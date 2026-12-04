@@ -1829,6 +1829,85 @@ def check_loading_jobs() -> bool:
     return ok
 
 
+def check_dump_ir_of_same_named_inputs() -> bool:
+    """
+    --dump-ir into a directory writes each input to <its file name>.ll. Inputs whose names are one
+    file there would share it, and the inputs that load at once would write it together. Each
+    must get a file of its own beside the others, named <its file name>.<suffix>.ll, the same
+    whatever the order of the inputs, that holds its own module and that the analyzer reads back.
+    That holds when the directories of two inputs differ by their case only, and when a source
+    directory has the name of an export. Inputs that share no name keep theirs.
+    """
+    print("=== Testing --dump-ir of inputs with the same file name ===")
+    ok = True
+    with tempfile.TemporaryDirectory(prefix="ct_dump_ir_names_") as tmp:
+        root = Path(tmp)
+        analyzer = str(Path(RUN_CONFIG.analyzer).resolve())
+
+        def function_of(source):
+            return "from_" + re.sub(r"\W", "_", source)
+
+        def exports(directory, inputs):
+            """Where a run wrote each module: {the functions it defines: [file]}, a file the
+            analyzer cannot read back counting as unreadable."""
+            out = root / directory
+            subprocess.run([analyzer, "--jobs=2", f"--dump-ir={out}/", *inputs], cwd=root,
+                           capture_output=True, text=True, timeout=RUN_CONFIG.analyzer_timeout)
+            found = {}
+            for export in sorted(path for path in out.rglob("*") if path.is_file()):
+                back = subprocess.run([analyzer, "--format=json", str(export)], cwd=root,
+                                      capture_output=True, text=True,
+                                      timeout=RUN_CONFIG.analyzer_timeout)
+                try:
+                    readable = back.returncode == 0 and "functions" in json.loads(back.stdout)
+                except json.JSONDecodeError:
+                    readable = False
+                defined = re.findall(r"^define [^@]*@(\w+)\(", export.read_text(), re.M)
+                holds = ",".join(sorted(defined)) if readable else "unreadable"
+                found.setdefault(holds, []).append(export.relative_to(out).as_posix())
+            return found
+
+        for label, inputs, keep_their_name in (
+            ("the same file name", ["a/unit.c", "b/unit.c"], []),
+            ("directories that differ by their case", ["x/A/unit.c", "y/a/unit.c"], []),
+            (
+                "a source directory named as an export",
+                ["one.c", "one.c.ll/foo.c", "other/foo.c"],
+                ["one.c"],
+            ),
+            ("different file names", ["a/unit.c", "a/other.c"], ["a/unit.c", "a/other.c"]),
+        ):
+            for source in inputs:
+                (root / source).parent.mkdir(parents=True, exist_ok=True)
+                (root / source).write_text(
+                    f"int {function_of(source)}(int value) {{ return value; }}\n"
+                )
+            expected = {
+                function_of(source): [
+                    Path(source).name + (".ll" if source in keep_their_name else ".<suffix>.ll")
+                ]
+                for source in inputs
+            }
+            directory = re.sub(r"\W", "-", label)
+            try:
+                found = exports(directory, inputs)
+                swapped = exports(directory + "-swapped", inputs[::-1])
+            except subprocess.TimeoutExpired:
+                found = swapped = {"timeout": []}
+            # The suffix comes from the path of the input: any eight hexadecimal digits here.
+            named = {
+                holds: [re.sub(r"\.[0-9a-f]{8}\.ll$", ".<suffix>.ll", name) for name in names]
+                for holds, names in found.items()
+            }
+            if named == expected and swapped == found:
+                print(f"  ✅ {label}: {found}")
+            else:
+                print(f"  ❌ {label}: {found}, in the other order {swapped}, expected {expected}")
+                ok = False
+    print()
+    return ok
+
+
 def check_reports_of_an_empty_and_a_filled_compile_ir_cache() -> bool:
     """
     A multi-file run gives the diagnostics and the functions of a run that loads its inputs one
@@ -6224,6 +6303,7 @@ def main() -> int:
         check_cycle_max_stack,
         check_compile_ir_format_switch,
         check_loading_jobs,
+        check_dump_ir_of_same_named_inputs,
         check_reports_of_an_empty_and_a_filled_compile_ir_cache,
         check_pipeline_subscriber_rollout_parity,
         check_pipeline_timing_traversal_instrumentation,
