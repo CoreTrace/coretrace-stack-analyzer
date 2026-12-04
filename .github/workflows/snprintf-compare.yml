@@ -2,6 +2,13 @@
 # Experimental, for the experiment/snprintf-compare branch only, not for main: what the
 # uninitialized-variable analysis may count as written by snprintf.
 #   - libc: which bytes of its destination a failing snprintf writes, with glibc and with musl.
+#   - compare: the reports of main's analyzer and of the analyzer of
+#     fix/uninitialized-snprintf-destination (#293), on one runner and on the same inputs. Both
+#     are built as the CI builds them. The checks of a buffer that snprintf fills run with main's
+#     analyzer, where they must fail, and with the fix's, where they must pass; the fixtures of
+#     what must stay reported must pass with both. Then each fixture of the fix's tree is
+#     analyzed alone by both, and main's sources as the Self-analysis step of ci.yml does. The
+#     diagnostics that only one of the two reports are listed and kept.
 name: Compare snprintf reports
 
 on:
@@ -14,6 +21,11 @@ permissions:
 concurrency:
   group: snprintf-compare
   cancel-in-progress: true
+
+env:
+  MAIN_SHA: 6ae059ba258382c4573c809603cdbb6023958a48
+  FIX_SHA: 6d3261163f35187db0adc5ec824e6012623c33b6
+  M: /work/scripts/scripts/bench/snprintf-compare
 
 defaults:
   run:
@@ -63,4 +75,106 @@ jobs:
       with:
         name: snprintf-libc
         path: out
+        retention-days: 90
+
+  compare:
+    name: main and the fix on the same inputs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        # main's commit and the fix's are needed next to the branch's.
+        fetch-depth: 0
+
+    # As ci.yml does on Linux, without ccache: every build here is a cold one.
+    - name: Install dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y build-essential cmake python3 \
+          ninja-build lld libz3-dev pkg-config
+        wget -O - https://apt.llvm.org/llvm-snapshot.gpg.key | sudo apt-key add -
+        UBUNTU_CODENAME=$(lsb_release -cs)
+        sudo apt-add-repository "deb http://apt.llvm.org/${UBUNTU_CODENAME}/ llvm-toolchain-${UBUNTU_CODENAME}-20 main"
+        sudo apt-get update
+        sudo apt-get install -y llvm-20 llvm-20-dev clang-20 libclang-20-dev
+
+    - name: Lay out the two source trees
+      run: |
+        sudo mkdir -p /work
+        sudo chown "$(id -u):$(id -g)" /work
+        mkdir -p /work/out
+        git fetch --no-tags origin "$FIX_SHA"
+        git worktree add --detach /work/scripts HEAD
+        git worktree add --detach /work/main "$MAIN_SHA"
+        git worktree add --detach /work/fix "$FIX_SHA"
+        # The fix is main and its own commits, nothing else.
+        test "$(git merge-base "$MAIN_SHA" "$FIX_SHA")" = "$MAIN_SHA"
+        {
+          echo "main  $MAIN_SHA"
+          echo "fix   $FIX_SHA"
+          git diff --stat "$MAIN_SHA" "$FIX_SHA"
+          echo "scripts $(git rev-parse HEAD)"
+          lscpu | grep -E '^ *(Model name|CPU\(s\)):'
+          uname -r
+          c++ --version | head -1
+        } | tee /work/out/machine.txt
+
+    - name: Build main
+      run: bash "$M/build.sh" main
+
+    - name: Build the fix
+      run: bash "$M/build.sh" fix
+
+    - name: The checks with main's analyzer (those of a filled buffer must fail)
+      timeout-minutes: 10
+      run: |
+        python3 -u "$M/red_green.py" /work/main/build/stack_usage_analyzer fail \
+          2>&1 | tee /work/out/checks-main.log
+
+    - name: The checks with the fix's analyzer (must pass)
+      if: ${{ !cancelled() }}
+      timeout-minutes: 10
+      run: |
+        python3 -u "$M/red_green.py" /work/fix/build/stack_usage_analyzer pass \
+          2>&1 | tee /work/out/checks-fix.log
+
+    - name: Compare on every fixture
+      if: ${{ !cancelled() }}
+      timeout-minutes: 30
+      run: |
+        python3 -u "$M/compare.py" --out /work/out \
+          --a main=/work/main/build/stack_usage_analyzer \
+          --b fix=/work/fix/build/stack_usage_analyzer \
+          fixtures /work/fix | tee /work/out/fixtures.log
+
+    - name: Compare on main's sources
+      if: ${{ !cancelled() }}
+      timeout-minutes: 15
+      run: |
+        python3 -u "$M/compare.py" --out /work/out \
+          --a main=/work/main/build/stack_usage_analyzer \
+          --b fix=/work/fix/build/stack_usage_analyzer \
+          project /work/main | tee /work/out/project.log
+
+    - name: Summary
+      if: always()
+      run: |
+        {
+          echo '### main and the fix on the same inputs'
+          echo '```'
+          cat /work/out/machine.txt 2>/dev/null || true
+          grep -hE '^with |passes$|FAILS$|^as expected' /work/out/checks-main.log /work/out/checks-fix.log 2>/dev/null || true
+          for mode in fixtures project; do
+            sed -n "/^${mode}: /,\$p" "/work/out/${mode}.log" 2>/dev/null || true
+          done
+          echo '```'
+        } >> "$GITHUB_STEP_SUMMARY"
+
+    - name: Keep the results
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: snprintf-compare
+        path: /work/out
         retention-days: 90
