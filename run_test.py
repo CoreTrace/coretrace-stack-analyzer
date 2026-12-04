@@ -1836,7 +1836,9 @@ def check_dump_ir_of_same_named_inputs() -> bool:
     must get a file of its own beside the others, named <its file name>.<suffix>.ll, the same
     whatever the order of the inputs, that holds its own module and that the analyzer reads back.
     That holds when the directories of two inputs differ by their case only, and when a source
-    directory has the name of an export. Inputs that share no name keep theirs.
+    directory has the name of an export. Inputs that share no name keep theirs. Arguments that
+    name one file are one input: the last of them, sorted, writes its file, once, as --timing
+    logs it, whether they spell its path in two ways or are the same argument twice.
     """
     print("=== Testing --dump-ir of inputs with the same file name ===")
     ok = True
@@ -1849,11 +1851,13 @@ def check_dump_ir_of_same_named_inputs() -> bool:
 
         def exports(directory, inputs):
             """Where a run wrote each module: {the functions it defines: [file]}, a file the
-            analyzer cannot read back counting as unreadable."""
+            analyzer cannot read back counting as unreadable, and the arguments that wrote one,
+            under "written by"."""
             out = root / directory
-            subprocess.run([analyzer, "--jobs=2", f"--dump-ir={out}/", *inputs], cwd=root,
-                           capture_output=True, text=True, timeout=RUN_CONFIG.analyzer_timeout)
-            found = {}
+            run = subprocess.run([analyzer, "--timing", "--jobs=2", f"--dump-ir={out}/", *inputs],
+                                 cwd=root, capture_output=True, text=True,
+                                 timeout=RUN_CONFIG.analyzer_timeout)
+            found = {"written by": sorted(re.findall(r"IR of (\S+) dumped to ", run.stderr))}
             for export in sorted(path for path in out.rglob("*") if path.is_file()):
                 back = subprocess.run([analyzer, "--format=json", str(export)], cwd=root,
                                       capture_output=True, text=True,
@@ -1876,8 +1880,19 @@ def check_dump_ir_of_same_named_inputs() -> bool:
                 ["one.c"],
             ),
             ("different file names", ["a/unit.c", "a/other.c"], ["a/unit.c", "a/other.c"]),
+            ("one file under two paths", ["a/unit.c", "./a/unit.c"], ["a/unit.c"]),
+            ("one file given twice", ["a/unit.c", "a/unit.c"], ["a/unit.c"]),
+            (
+                "one file under two paths and another of its name",
+                ["a/unit.c", "./a/unit.c", "b/unit.c"],
+                [],
+            ),
         ):
-            for source in inputs:
+            # A file under each of its spellings; the greatest one is the last one sorted.
+            spellings = {}
+            for argument in inputs:
+                spellings.setdefault(os.path.normpath(argument), []).append(argument)
+            for source in spellings:
                 (root / source).parent.mkdir(parents=True, exist_ok=True)
                 (root / source).write_text(
                     f"int {function_of(source)}(int value) {{ return value; }}\n"
@@ -1886,8 +1901,9 @@ def check_dump_ir_of_same_named_inputs() -> bool:
                 function_of(source): [
                     Path(source).name + (".ll" if source in keep_their_name else ".<suffix>.ll")
                 ]
-                for source in inputs
+                for source in spellings
             }
+            expected["written by"] = sorted(max(written) for written in spellings.values())
             directory = re.sub(r"\W", "-", label)
             try:
                 found = exports(directory, inputs)
