@@ -732,6 +732,9 @@ namespace ctrace::stack::analysis
             }
             module.print(os, nullptr);
             os.flush();
+            if (config.timing)
+                coretrace::log(coretrace::Level::Info, "IR of {} dumped to {}\n", inputPath,
+                               outPath.string());
             return true;
         }
 
