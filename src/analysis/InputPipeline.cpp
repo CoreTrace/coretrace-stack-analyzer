@@ -722,6 +722,19 @@ namespace ctrace::stack::analysis
             if (!resolveDumpIRPath(config, inputPath, baseDir, outPath, error))
                 return false;
 
+            // One input writes each file, whichever load at once: an argument that names the
+            // file of another argument leaves its IR to that one, and an argument given twice
+            // writes it once.
+            if (config.dumpIRWriters)
+            {
+                DumpIRWriters& writers = *config.dumpIRWriters;
+                if (writers.left.contains(inputPath))
+                    return true;
+                const std::lock_guard<std::mutex> lock(writers.mutex);
+                if (!writers.written.insert(outPath.string()).second)
+                    return true;
+            }
+
             std::error_code ec;
             llvm::raw_fd_ostream os(outPath.string(), ec, llvm::sys::fs::OF_Text);
             if (ec)
