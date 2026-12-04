@@ -934,8 +934,9 @@ static bool dumpIRNamesOfInputs(const std::vector<std::string>& inputFilenames,
             std::uint32_t hash = 2166136261u;
             for (const char c : relative + std::string(attempt, '#'))
                 hash = (hash ^ static_cast<unsigned char>(c)) * 16777619u;
-            char suffix[9];
-            std::snprintf(suffix, sizeof suffix, "%08x", static_cast<unsigned>(hash));
+            std::string suffix(8, '0');
+            for (std::size_t digit = suffix.size(); digit > 0; hash >>= 4)
+                suffix[--digit] = "0123456789abcdef"[hash & 0xF];
             const std::string candidate = fileNames[self] + "." + suffix + ".ll";
             const Taken taken = take(candidate, self);
             if (taken == Taken::Yes)
