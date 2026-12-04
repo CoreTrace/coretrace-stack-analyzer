@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <set>
 #include <span>
@@ -85,6 +86,9 @@ namespace ctrace::stack
         // Max stacks and recursion over one call graph of the modules analyzed together, which
         // they were prepared for: the pipeline then leaves their IR as it is.
         std::shared_ptr<const analysis::GlobalStackFacts> globalStackFacts;
+        // --dump-ir into a directory: the file name, in that directory, of each input that would
+        // share <its file name>.ll with another one. An input that is not listed gets that name.
+        std::shared_ptr<const std::map<std::string, std::string>> dumpIRNames;
 
         std::vector<std::string> excludeDirs;
         std::vector<std::string> extraCompileArgs;
