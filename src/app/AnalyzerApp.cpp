@@ -836,12 +836,14 @@ static void excludeInputFiles(std::vector<std::string>& inputFilenames, const An
 // and the other inputs keep the name they always had. What is one file is for the file system
 // of the directory to say, which may ignore the case of a name: every name is first created,
 // alone, in a directory of trials beside the exports. The names depend on the inputs, not on
-// their order. @names gets the inputs that do not keep their name. False, with @error, when
+// their order. @names gets the inputs that do not keep their name. Arguments that name one file
+// have one name, and one of them writes it: @left gets the others. False, with @error, when
 // the directory cannot be used.
 static bool dumpIRNamesOfInputs(const std::vector<std::string>& inputFilenames,
                                 const std::filesystem::path& directory,
                                 const std::filesystem::path& start,
-                                std::map<std::string, std::string>& names, std::string& error)
+                                std::map<std::string, std::string>& names,
+                                std::set<std::string>& left, std::string& error)
 {
     namespace fs = std::filesystem;
 
@@ -853,6 +855,17 @@ static bool dumpIRNamesOfInputs(const std::vector<std::string>& inputFilenames,
         if (path.is_relative())
             path = start / path;
         inputsByPath[path.lexically_normal().generic_string()].push_back(input);
+    }
+    // Its IR depends on how the argument spells the path. The inputs load sorted: the last
+    // spelling took the file when they loaded in turn, and writes it now that they load at once.
+    for (const auto& [path, inputs] : inputsByPath)
+    {
+        const std::string& writer = *std::max_element(inputs.begin(), inputs.end());
+        for (const std::string& input : inputs)
+        {
+            if (input != writer)
+                left.insert(input);
+        }
     }
 
     std::error_code ec;
@@ -992,11 +1005,13 @@ static AppStatus configureDumpIRPath(const std::vector<std::string>& inputFilena
         const std::filesystem::path directory =
             dumpPath.is_relative() ? start / dumpPath : dumpPath;
         std::map<std::string, std::string> names;
+        auto writers = std::make_shared<DumpIRWriters>();
         std::string error;
-        if (!dumpIRNamesOfInputs(inputFilenames, directory, start, names, error))
+        if (!dumpIRNamesOfInputs(inputFilenames, directory, start, names, writers->left, error))
             return AppStatus::failure(error);
         cfg.dumpIRNames =
             std::make_shared<const std::map<std::string, std::string>>(std::move(names));
+        cfg.dumpIRWriters = std::move(writers);
     }
     return AppStatus::success();
 }
