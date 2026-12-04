@@ -2222,6 +2222,48 @@ namespace ctrace::stack::analysis
             return true;
         }
 
+        // snprintf and vsnprintf write at most the size they are given, terminator included:
+        // nothing when it is zero and, otherwise, at least the first byte of the destination, a
+        // character or the terminator. A call that fails writes that byte too with glibc, musl
+        // and the C library of macOS; the standard does not say. How far they write beyond it
+        // depends on the formatted text, which is not followed. With two sizes the call counts
+        // as a write of the destination, of no known byte: one that is not a constant, which
+        // may be zero, and one over INT_MAX, with which musl 1.2.3 fails before it writes
+        // anything.
+        static bool tryApplyBoundedFormatDeclarationWriteEffects(
+            const llvm::CallBase& CB, const llvm::Function* callee,
+            const TrackedObjectContext& tracked, const llvm::DataLayout& DL,
+            InitRangeState& initialized, llvm::BitVector* writeSeen,
+            FunctionSummary* currentSummary, bool asDeclaration)
+        {
+            if (!callee || !asDeclaration)
+                return false;
+
+            const llvm::StringRef calleeName = normalizeDeclarationCalleeName(callee->getName());
+            const bool isSnprintfLike = calleeName == "snprintf" || calleeName == "snprintf_chk" ||
+                                        calleeName == "vsnprintf" || calleeName == "vsnprintf_chk";
+            if (!isSnprintfLike)
+                return false;
+            if (CB.arg_size() <= 2)
+                return false;
+
+            // INT_MAX, which is the same on the targets analyzed.
+            constexpr std::uint64_t greatestSize = 0x7fffffff;
+            const llvm::Value* dest = CB.getArgOperand(0);
+            const auto* sizeConst = llvm::dyn_cast<llvm::ConstantInt>(CB.getArgOperand(1));
+            if (!sizeConst || sizeConst->getValue().ugt(greatestSize))
+            {
+                markPotentialWriteOnPointerOperand(dest, tracked, DL, writeSeen, currentSummary);
+            }
+            else if (!sizeConst->isZero())
+            {
+                const std::uint64_t firstByte = 1;
+                markKnownWriteOnPointerOperand(dest, tracked, DL, initialized, writeSeen,
+                                               currentSummary, firstByte);
+            }
+            return true;
+        }
+
         static void applyExternalDeclarationCallWriteEffects(
             const llvm::CallBase& CB, const llvm::Function* callee,
             const TrackedObjectContext& tracked, const llvm::DataLayout& DL,
@@ -2232,6 +2274,11 @@ namespace ctrace::stack::analysis
                 return;
 
             if (tryApplyBoundedMemTransferDeclarationWriteEffects(
+                    CB, callee, tracked, DL, initialized, writeSeen, currentSummary, asDeclaration))
+            {
+                return;
+            }
+            if (tryApplyBoundedFormatDeclarationWriteEffects(
                     CB, callee, tracked, DL, initialized, writeSeen, currentSummary, asDeclaration))
             {
                 return;
