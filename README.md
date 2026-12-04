@@ -280,6 +280,8 @@ A model path given to one of these three options that is not a readable file sto
 --smt-budget-nodes=<N> sets per-query complexity budget
 --smt-rules=<csv> restricts SMT to selected rule ids (example: recursion,integer-overflow)
 --dump-ir=<path> writes LLVM IR to a file (or directory for multiple inputs)
+                 in a directory, each input gets <file name>.ll; inputs that would share that
+                 file get <file name>.<suffix>.ll each, the suffix coming from their path
 -I<dir> or -I <dir> adds an include directory
 -D<name>[=value] or -D <name>[=value] defines a macro
 --only-file=<path> or --only-file <path> filters by file
