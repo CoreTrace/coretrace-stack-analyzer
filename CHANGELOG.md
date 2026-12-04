@@ -95,7 +95,9 @@ Notable changes are grouped by release. See [all releases](https://github.com/Co
 - `--dump-ir` into a directory gives a file of its own to each of the inputs whose names are
   one file there: `a/unit.c` and `b/unit.c` are each written to `unit.c.<suffix>.ll`, the
   suffix coming from their path, whatever their order. They shared `unit.c.ll`, which the last
-  one loaded took. The other inputs keep `<file name>.ll`.
+  one loaded took. The other inputs keep `<file name>.ll`. Arguments that name one file, such
+  as `a/unit.c` and `./a/unit.c`, have one file, which the last of them, sorted, writes, once.
+  `--timing` logs each file written.
 
 ## v0.22.0
 
