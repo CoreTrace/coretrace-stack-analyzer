@@ -1,16 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # Experimental, for the experiment/snprintf-compare branch only, not for main: the reports of
-# three analyzers on one runner and on the same inputs, each built as the CI builds it.
-#   - main: the main that the two branches started from;
-#   - base: fix/uninitialized-snprintf-format-bytes (#295), which counts the bytes that a
-#     literal format always writes;
-#   - fix: fix/uninitialized-snprintf-checked-result (#296), which counts what a call wrote
-#     where its result was checked.
-# The check of the reads after a checked result runs with the base's analyzer, where it must
-# fail, and with the fix's, where it must pass; the fixtures of what must stay reported
-# must pass with both. Then each fixture of the fix's tree is analyzed alone by the base and by
-# the fix, and by main and by the fix, and main's sources as the Self-analysis step of ci.yml
-# does. The diagnostics that only one of the two reports are listed and kept.
+# main's analyzer and of the analyzer of fix/uninitialized-snprintf-destination (#294), on one
+# runner and on the same inputs. Both are built as the CI builds them. The checks of a buffer
+# that snprintf fills, and of a size that is proven to be zero, run with main's analyzer, where
+# they must fail, and with the fix's, where they must pass; the fixtures of what must stay
+# reported must pass with both. Then each fixture of the fix's tree is analyzed alone by both,
+# so is lost/test/lost-alerts.c, three sizes of zero that the fix does not see, and main's
+# sources as the Self-analysis step of ci.yml does. The diagnostics that only one of the two
+# reports are listed and kept.
 name: Compare snprintf reports
 
 on:
@@ -26,8 +23,7 @@ concurrency:
 
 env:
   MAIN_SHA: 6ae059ba258382c4573c809603cdbb6023958a48
-  BASE_SHA: 3ed8230ecb7bb3b79105a5a01f3c605aebfa43b6
-  FIX_SHA: 002a5e64678f33502b0b0ec9068e1a9fd77f30d0
+  FIX_SHA: ec35559b1a68d9b9565b904a3730b1555ec4b6e5
   M: /work/scripts/scripts/bench/snprintf-compare
 
 defaults:
@@ -36,7 +32,7 @@ defaults:
 
 jobs:
   compare:
-    name: main, the base and the fix on the same inputs
+    name: main and the fix on the same inputs
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -57,7 +53,7 @@ jobs:
         sudo apt-get update
         sudo apt-get install -y llvm-20 llvm-20-dev clang-20 libclang-20-dev
 
-    - name: Lay out the three source trees
+    - name: Lay out the two source trees
       run: |
         sudo mkdir -p /work
         sudo chown "$(id -u):$(id -g)" /work
@@ -65,16 +61,13 @@ jobs:
         git fetch --no-tags origin "$FIX_SHA"
         git worktree add --detach /work/scripts HEAD
         git worktree add --detach /work/main "$MAIN_SHA"
-        git worktree add --detach /work/base "$BASE_SHA"
         git worktree add --detach /work/fix "$FIX_SHA"
-        # The base is main and its own commits, the fix is the base and its own, nothing else.
-        test "$(git merge-base "$MAIN_SHA" "$BASE_SHA")" = "$MAIN_SHA"
-        test "$(git merge-base "$BASE_SHA" "$FIX_SHA")" = "$BASE_SHA"
+        # The fix is main and its own commits, nothing else.
+        test "$(git merge-base "$MAIN_SHA" "$FIX_SHA")" = "$MAIN_SHA"
         {
           echo "main  $MAIN_SHA"
-          echo "base  $BASE_SHA"
           echo "fix   $FIX_SHA"
-          git diff --stat "$BASE_SHA" "$FIX_SHA"
+          git diff --stat "$MAIN_SHA" "$FIX_SHA"
           echo "scripts $(git rev-parse HEAD)"
           lscpu | grep -E '^ *(Model name|CPU\(s\)):'
           uname -r
@@ -84,17 +77,14 @@ jobs:
     - name: Build main
       run: bash "$M/build.sh" main
 
-    - name: Build the base
-      run: bash "$M/build.sh" base
-
     - name: Build the fix
       run: bash "$M/build.sh" fix
 
-    - name: The checks with the base's analyzer (that of a checked result must fail)
+    - name: The checks with main's analyzer (those of a filled buffer must fail)
       timeout-minutes: 10
       run: |
-        python3 -u "$M/red_green.py" /work/base/build/stack_usage_analyzer fail \
-          2>&1 | tee /work/out/checks-base.log
+        python3 -u "$M/red_green.py" /work/main/build/stack_usage_analyzer fail \
+          2>&1 | tee /work/out/checks-main.log
 
     - name: The checks with the fix's analyzer (must pass)
       if: ${{ !cancelled() }}
@@ -103,47 +93,47 @@ jobs:
         python3 -u "$M/red_green.py" /work/fix/build/stack_usage_analyzer pass \
           2>&1 | tee /work/out/checks-fix.log
 
-    - name: Compare the base and the fix on every fixture
+    - name: Compare on every fixture
       if: ${{ !cancelled() }}
       timeout-minutes: 30
       run: |
-        mkdir -p /work/out/base-fix
-        python3 -u "$M/compare.py" --out /work/out/base-fix \
-          --a base=/work/base/build/stack_usage_analyzer \
-          --b fix=/work/fix/build/stack_usage_analyzer \
-          fixtures /work/fix | tee /work/out/base-fix/fixtures.log
-
-    - name: Compare main and the fix on every fixture
-      if: ${{ !cancelled() }}
-      timeout-minutes: 30
-      run: |
-        mkdir -p /work/out/main-fix
-        python3 -u "$M/compare.py" --out /work/out/main-fix \
+        python3 -u "$M/compare.py" --out /work/out \
           --a main=/work/main/build/stack_usage_analyzer \
           --b fix=/work/fix/build/stack_usage_analyzer \
-          fixtures /work/fix | tee /work/out/main-fix/fixtures.log
+          fixtures /work/fix | tee /work/out/fixtures.log
 
-    - name: Compare main and the fix on main's sources
+    - name: Compare on the three sizes of zero that the fix does not see
+      if: ${{ !cancelled() }}
+      timeout-minutes: 5
+      run: |
+        mkdir -p /work/out/lost
+        python3 -u "$M/compare.py" --out /work/out/lost \
+          --a main=/work/main/build/stack_usage_analyzer \
+          --b fix=/work/fix/build/stack_usage_analyzer \
+          fixtures "$M/lost" | tee /work/out/lost/fixtures.log
+
+    - name: Compare on main's sources
       if: ${{ !cancelled() }}
       timeout-minutes: 15
       run: |
-        python3 -u "$M/compare.py" --out /work/out/main-fix \
+        python3 -u "$M/compare.py" --out /work/out \
           --a main=/work/main/build/stack_usage_analyzer \
           --b fix=/work/fix/build/stack_usage_analyzer \
-          project /work/main | tee /work/out/main-fix/project.log
+          project /work/main | tee /work/out/project.log
 
     - name: Summary
       if: always()
       run: |
         {
-          echo '### main, the base and the fix on the same inputs'
+          echo '### main and the fix on the same inputs'
           echo '```'
           cat /work/out/machine.txt 2>/dev/null || true
-          grep -hE '^with |passes$|FAILS$|^as expected' /work/out/checks-base.log /work/out/checks-fix.log 2>/dev/null || true
-          for log in base-fix/fixtures main-fix/fixtures main-fix/project; do
-            echo "== ${log}"
-            sed -n "/^${log##*/}: /,\$p" "/work/out/${log}.log" 2>/dev/null || true
+          grep -hE '^with |passes$|FAILS$|^as expected' /work/out/checks-main.log /work/out/checks-fix.log 2>/dev/null || true
+          for mode in fixtures project; do
+            sed -n "/^${mode}: /,\$p" "/work/out/${mode}.log" 2>/dev/null || true
           done
+          echo '== the three sizes of zero that the fix does not see'
+          cat /work/out/lost/fixtures.log 2>/dev/null || true
           echo '```'
         } >> "$GITHUB_STEP_SUMMARY"
 

@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""The checks around a checked result of snprintf, run with one analyzer.
+"""The checks that the fix adds or changes, run with one analyzer.
 
 Usage: red_green.py ANALYZER fail|pass
 
-The fixtures and run_test.py are those of /work/fix. With the base's analyzer the check of the
-reads after a checked result must fail, with the fix's it must pass. The fixtures of what must
-stay reported, and those that the base already passes, must pass with both. Exits 0 when that
-holds.
+The fixtures and run_test.py are those of /work/fix. With main's analyzer the checks of a buffer
+that snprintf fills must fail, with the fix's they must pass. The fixtures of what must stay
+reported must pass with both. Exits 0 when that holds.
 """
 import importlib.util
 import os
@@ -19,13 +18,17 @@ UNINITIALIZED = FIX / "test" / "uninitialized-variable"
 SECURITY = FIX / "test" / "security"
 
 FILLED = [
-    UNINITIALIZED / "uninitialized-local-snprintf-checked-result.c",
+    UNINITIALIZED / "uninitialized-local-snprintf-destination.c",
+    UNINITIALIZED / "uninitialized-local-snprintf-variable-size.c",
+    UNINITIALIZED / "uninitialized-local-vsnprintf-destination.c",
+    UNINITIALIZED / "uninitialized-local-snprintf-first-byte.c",
+    UNINITIALIZED / "uninitialized-local-snprintf-wrapper.c",
+    UNINITIALIZED / "uninitialized-local-snprintf-zero-size-on-path.c",
+    UNINITIALIZED / "uninitialized-local-snprintf-zero-size-local.c",
+    SECURITY / "format-string" / "02_format_string.c",
+    SECURITY / "command-injection" / "08_command_injection.c",
 ]
 STILL_REPORTED = [
-    UNINITIALIZED / "uninitialized-local-snprintf-unchecked-result.c",
-    UNINITIALIZED / "uninitialized-local-snprintf-format-bytes.c",
-    UNINITIALIZED / "uninitialized-local-snprintf-failing-format.c",
-    UNINITIALIZED / "uninitialized-local-snprintf-beyond-format.c",
     UNINITIALIZED / "uninitialized-local-snprintf-zero-size.c",
     UNINITIALIZED / "uninitialized-local-snprintf-unwritten-bytes.c",
     UNINITIALIZED / "uninitialized-local-snprintf-oversized-size.c",
@@ -49,15 +52,15 @@ def main():
         return ok
 
     new = {path.name: fixture(path) for path in FILLED}
+    new["check_uninitialized_snprintf_cross_tu"] = run_test.check_uninitialized_snprintf_cross_tu()
     kept = {path.name: fixture(path) for path in STILL_REPORTED}
-    kept["check_uninitialized_snprintf_cross_tu"] = run_test.check_uninitialized_snprintf_cross_tu()
 
     print("with %s:" % analyzer)
     for name, ok in {**new, **kept}.items():
         print("  %-52s %s" % (name, "passes" if ok else "FAILS"))
     wanted = expected == "pass"
     as_expected = all(ok == wanted for ok in new.values()) and all(kept.values())
-    print("as expected (the check of a checked result %s, what stays reported passes): %s" % (
+    print("as expected (the checks of a filled buffer %s, what stays reported passes): %s" % (
         expected, as_expected), flush=True)
     sys.exit(0 if as_expected else 1)
 
