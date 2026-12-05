@@ -2222,14 +2222,124 @@ namespace ctrace::stack::analysis
             return true;
         }
 
+        // The characters that every call with the literal @format prints before the terminator:
+        // its plain characters and the least that each conversion prints. Zero as soon as one
+        // conversion may make the call fail, since a call that fails may write the terminator
+        // alone, whatever its format begins with: the C library of macOS does. May fail, here, a
+        // wide character or string, which may have no encoding; a width, a precision or a string
+        // of unknown length, with which the output may exceed INT_MAX; a string under a
+        // precision, which fails on an incomplete multibyte character where glibc has its bug
+        // 6530; a floating-point number, for which glibc allocates when the text is long and
+        // fails when it cannot; and whatever is not followed (%n, %p, a numbered argument).
+        // A %s is followed when the call has its argument as a literal: @arguments, from
+        // @nextArgument on, or null for a va_list.
+        static std::uint64_t leastFormattedLength(llvm::StringRef format,
+                                                  const llvm::CallBase* arguments,
+                                                  unsigned nextArgument)
+        {
+            // What one conversion must be able to print (C17 7.21.6.1p15). A format, a width,
+            // a precision and a literal within it cannot make the output exceed INT_MAX.
+            static constexpr std::uint64_t greatestConversion = 4095;
+            if (format.size() > greatestConversion)
+                return 0;
+
+            // The number written at @i, zero when there is none; false when it is too great.
+            const auto number = [&format](std::size_t& i, std::uint64_t& value)
+            {
+                value = 0;
+                for (; i < format.size() && format[i] >= '0' && format[i] <= '9'; ++i)
+                {
+                    value = value * 10 + static_cast<unsigned>(format[i] - '0');
+                    if (value > greatestConversion)
+                        return false;
+                }
+                return true;
+            };
+
+            std::uint64_t least = 0;
+            for (std::size_t i = 0; i < format.size();)
+            {
+                const bool isPlain = format[i] != '%';
+                const bool isPercent = !isPlain && i + 1 < format.size() && format[i + 1] == '%';
+                if (isPlain || isPercent)
+                {
+                    ++least;
+                    i += isPercent ? 2 : 1;
+                    continue;
+                }
+                ++i;
+
+                // A plus or a space puts a sign before every signed number.
+                std::uint64_t sign = 0;
+                for (; i < format.size() && llvm::StringRef("-+ #0").contains(format[i]); ++i)
+                {
+                    if (format[i] == '+' || format[i] == ' ')
+                        sign = 1;
+                }
+                std::uint64_t width = 0;
+                std::uint64_t precision = 0;
+                if (!number(i, width))
+                    return 0;
+                const bool hasPrecision = i < format.size() && format[i] == '.';
+                if (hasPrecision && !number(++i, precision))
+                    return 0;
+                bool isLong = false;
+                for (; i < format.size() && llvm::StringRef("hljzt").contains(format[i]); ++i)
+                    isLong = isLong || format[i] == 'l';
+                if (i == format.size())
+                    return 0;
+
+                std::uint64_t printed = 0;
+                switch (format[i++])
+                {
+                // As many digits as the precision: none for a zero under a precision of zero.
+                case 'd':
+                case 'i':
+                    printed = sign + (hasPrecision ? precision : 1);
+                    break;
+                case 'u':
+                case 'o':
+                case 'x':
+                case 'X':
+                    printed = hasPrecision ? precision : 1;
+                    break;
+                case 'c':
+                    if (isLong)
+                        return 0;
+                    printed = 1;
+                    break;
+                case 's':
+                {
+                    llvm::StringRef text;
+                    if (isLong || hasPrecision || !arguments ||
+                        nextArgument >= arguments->arg_size() ||
+                        !llvm::getConstantStringInfo(arguments->getArgOperand(nextArgument),
+                                                     text) ||
+                        text.size() > greatestConversion)
+                    {
+                        return 0;
+                    }
+                    printed = text.size();
+                    break;
+                }
+                // A width or a precision taken from an argument ends here too.
+                default:
+                    return 0;
+                }
+                ++nextArgument;
+                least += std::max(width, printed);
+            }
+            return least;
+        }
+
         // snprintf and vsnprintf write at most the size they are given, terminator included:
         // nothing when it is zero and, otherwise, at least the first byte of the destination, a
         // character or the terminator. A call that fails writes that byte too with glibc, musl
-        // and the C library of macOS; the standard does not say. How far they write beyond it
-        // depends on the formatted text, which is not followed. With two sizes the call counts
-        // as a write of the destination, of no known byte: one that is not a constant, which
-        // may be zero, and one over INT_MAX, with which musl 1.2.3 fails before it writes
-        // anything.
+        // and the C library of macOS; the standard does not say. Beyond it they write what a
+        // literal format always prints, and its terminator, within the size. With two sizes the
+        // call counts as a write of the destination, of no known byte: one that is not a
+        // constant, which may be zero, and one over INT_MAX, with which musl 1.2.3 fails before
+        // it writes anything.
         static bool tryApplyBoundedFormatDeclarationWriteEffects(
             const llvm::CallBase& CB, const llvm::Function* callee,
             const TrackedObjectContext& tracked, const llvm::DataLayout& DL,
@@ -2257,9 +2367,20 @@ namespace ctrace::stack::analysis
             }
             else if (!sizeConst->isZero())
             {
-                const std::uint64_t firstByte = 1;
+                // The fortified forms take a flag and the size of the destination before it.
+                const unsigned formatIdx = calleeName.ends_with("_chk") ? 4 : 2;
+                std::uint64_t least = 0;
+                llvm::StringRef format;
+                if (formatIdx < CB.arg_size() &&
+                    llvm::getConstantStringInfo(CB.getArgOperand(formatIdx), format))
+                {
+                    const bool takesArguments = !calleeName.starts_with("v");
+                    least =
+                        leastFormattedLength(format, takesArguments ? &CB : nullptr, formatIdx + 1);
+                }
+                const std::uint64_t alwaysWritten = std::min(least + 1, sizeConst->getZExtValue());
                 markKnownWriteOnPointerOperand(dest, tracked, DL, initialized, writeSeen,
-                                               currentSummary, firstByte);
+                                               currentSummary, alwaysWritten);
             }
             return true;
         }
