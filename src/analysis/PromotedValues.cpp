@@ -406,4 +406,38 @@ namespace ctrace::stack::analysis
                scev.isKnownPredicateAt(ICmpInst::ICMP_SLT, indexValue,
                                        scev.getConstant(type, upper, /*isSigned=*/true), at);
     }
+
+    const llvm::Argument* PromotedValues::parameterThatZeroes(const llvm::Instruction& access,
+                                                              const llvm::Value& value)
+    {
+        const Function& original = *access.getFunction();
+        PromotedFunction* promoted = impl_->promoted(original);
+        const auto* at = dyn_cast_or_null<Instruction>(impl_->copyOf(&access));
+        const Value* copied = impl_->copyOf(&value);
+        if (!promoted || !at || !copied || !copied->getType()->isIntegerTy())
+            return nullptr;
+
+        ScalarEvolution& scev = promoted->scev;
+        const SCEV* expression = scev.getSCEVAtScope(scev.getSCEV(const_cast<Value*>(copied)),
+                                                     promoted->loops.getLoopFor(at->getParent()));
+        for (Argument& parameter : promoted->function.args())
+        {
+            if (!parameter.getType()->isIntegerTy())
+                continue;
+            const bool isUsed =
+                SCEVExprContains(expression,
+                                 [&](const SCEV* part)
+                                 {
+                                     const auto* unknown = dyn_cast<SCEVUnknown>(part);
+                                     return unknown && unknown->getValue() == &parameter;
+                                 });
+            if (!isUsed)
+                continue;
+            ValueToSCEVMapTy asZero;
+            asZero[&parameter] = scev.getZero(parameter.getType());
+            if (SCEVParameterRewriter::rewrite(expression, scev, asZero)->isZero())
+                return original.getArg(parameter.getArgNo());
+        }
+        return nullptr;
+    }
 } // namespace ctrace::stack::analysis

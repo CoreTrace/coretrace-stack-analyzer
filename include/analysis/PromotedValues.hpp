@@ -7,6 +7,7 @@
 
 namespace llvm
 {
+    class Argument;
     class Function;
     class Instruction;
     class Module;
@@ -72,6 +73,13 @@ namespace ctrace::stack::analysis
         /// runs, reading the index as signed.
         [[nodiscard]] bool provesWithin(const llvm::Instruction& access, const llvm::Value& index,
                                         std::int64_t lower, std::int64_t upper);
+
+        /// The parameter of the function of @p access that leaves @p value at zero whenever it
+        /// is zero itself: ScalarEvolution folds the value that reaches @p access to zero once
+        /// that parameter is taken as zero. Null when it finds none. All three belong to the
+        /// original IR.
+        [[nodiscard]] const llvm::Argument* parameterThatZeroes(const llvm::Instruction& access,
+                                                                const llvm::Value& value);
 
       private:
         struct Impl;
