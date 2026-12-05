@@ -25,10 +25,12 @@
 #include <llvm/BinaryFormat/Dwarf.h>
 #include <llvm/IR/Argument.h>
 #include <llvm/IR/CFG.h>
+#include <llvm/IR/ConstantRange.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DataLayout.h>
 #include <llvm/IR/DebugInfo.h>
 #include <llvm/IR/DebugInfoMetadata.h>
+#include <llvm/IR/Dominators.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
@@ -2222,14 +2224,163 @@ namespace ctrace::stack::analysis
             return true;
         }
 
+        // The value that @value extends, which is zero exactly when @value is.
+        static const llvm::Value* withoutExtension(const llvm::Value* value)
+        {
+            while (llvm::isa<llvm::ZExtInst>(value) || llvm::isa<llvm::SExtInst>(value))
+                value = llvm::cast<llvm::CastInst>(value)->getOperand(0);
+            return value;
+        }
+
+        // The stores to the local that @load reads, when nothing else changes that local: its
+        // address is used by loads and by these stores alone, and each of them writes the whole
+        // value that @load reads, not a part of it. None otherwise.
+        static llvm::SmallVector<const llvm::StoreInst*, 2>
+        storesOfLocalReadBy(const llvm::LoadInst& load)
+        {
+            llvm::SmallVector<const llvm::StoreInst*, 2> stores;
+            const auto* local = llvm::dyn_cast<llvm::AllocaInst>(load.getPointerOperand());
+            if (!local || load.isVolatile())
+                return stores;
+
+            for (const llvm::User* user : local->users())
+            {
+                if (llvm::isa<llvm::LoadInst>(user))
+                    continue;
+                const auto* store = llvm::dyn_cast<llvm::StoreInst>(user);
+                if (!store || store->getPointerOperand() != local ||
+                    store->getValueOperand() == local ||
+                    store->getValueOperand()->getType() != load.getType())
+                {
+                    return {};
+                }
+                stores.push_back(store);
+            }
+            return stores;
+        }
+
+        // An edge of a branch on which a comparison leaves @compared no value but zero.
+        struct EdgeWhereZero
+        {
+            const llvm::Value* compared = nullptr;
+            const llvm::BasicBlock* from = nullptr;
+            const llvm::BasicBlock* to = nullptr;
+        };
+
+        // Adds to @edges those of the branches on a comparison of @value, or of an extension of
+        // it, with a constant.
+        static void collectEdgesWhereZero(const llvm::Value* value,
+                                          llvm::SmallVectorImpl<EdgeWhereZero>& edges)
+        {
+            llvm::SmallVector<const llvm::Value*, 4> forms{value};
+            for (std::size_t i = 0; i < forms.size(); ++i)
+            {
+                for (const llvm::User* user : forms[i]->users())
+                {
+                    if (llvm::isa<llvm::ZExtInst>(user) || llvm::isa<llvm::SExtInst>(user))
+                    {
+                        forms.push_back(user);
+                        continue;
+                    }
+                    const auto* compare = llvm::dyn_cast<llvm::ICmpInst>(user);
+                    if (!compare)
+                        continue;
+                    // The comparison as it reads with the constant on its right.
+                    llvm::CmpInst::Predicate predicate = compare->getPredicate();
+                    const auto* bound = llvm::dyn_cast<llvm::ConstantInt>(compare->getOperand(1));
+                    if (!bound)
+                    {
+                        bound = llvm::dyn_cast<llvm::ConstantInt>(compare->getOperand(0));
+                        predicate = llvm::CmpInst::getSwappedPredicate(predicate);
+                    }
+                    if (!bound)
+                        continue;
+
+                    for (const llvm::User* compareUser : compare->users())
+                    {
+                        const auto* branch = llvm::dyn_cast<llvm::BranchInst>(compareUser);
+                        if (!branch || !branch->isConditional() ||
+                            branch->getSuccessor(0) == branch->getSuccessor(1))
+                        {
+                            continue;
+                        }
+                        for (const unsigned successor : {0u, 1u})
+                        {
+                            const llvm::ConstantRange left =
+                                llvm::ConstantRange::makeExactICmpRegion(
+                                    successor == 0 ? predicate
+                                                   : llvm::CmpInst::getInversePredicate(predicate),
+                                    bound->getValue());
+                            if (left.isSingleElement() && left.getSingleElement()->isZero())
+                            {
+                                edges.push_back(
+                                    {value, branch->getParent(), branch->getSuccessor(successor)});
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Whether @size, the size given to the call @CB, is zero whenever the call runs. It is
+        // when every path to the call takes an edge on which a comparison leaves that same
+        // value zero. The same value is @size itself, or another load of the local it is read
+        // from, when that local is stored once and before both loads.
+        static bool isSizeZeroAtCall(const llvm::Value* size, const llvm::CallBase& CB)
+        {
+            size = withoutExtension(size);
+            // The uses of a constant are not all in this function.
+            if (!llvm::isa<llvm::Instruction>(size) && !llvm::isa<llvm::Argument>(size))
+                return false;
+            const auto* sizeLoad = llvm::dyn_cast<llvm::LoadInst>(size);
+            llvm::SmallVector<const llvm::StoreInst*, 2> stores;
+            if (sizeLoad)
+                stores = storesOfLocalReadBy(*sizeLoad);
+            const llvm::StoreInst* onlyStore = stores.size() == 1 ? stores.front() : nullptr;
+
+            llvm::SmallVector<EdgeWhereZero, 4> edges;
+            collectEdgesWhereZero(size, edges);
+            if (onlyStore)
+            {
+                for (const llvm::User* user : onlyStore->getPointerOperand()->users())
+                {
+                    const auto* otherLoad = llvm::dyn_cast<llvm::LoadInst>(user);
+                    if (otherLoad && otherLoad != sizeLoad && !otherLoad->isVolatile() &&
+                        otherLoad->getType() == sizeLoad->getType())
+                    {
+                        collectEdgesWhereZero(otherLoad, edges);
+                    }
+                }
+            }
+            if (edges.empty())
+                return false;
+
+            // Only read: the tree has no constructor from a const function.
+            const llvm::DominatorTree DT(const_cast<llvm::Function&>(*CB.getFunction()));
+            const bool isStoredBeforeSize = onlyStore && DT.dominates(onlyStore, sizeLoad);
+            for (const EdgeWhereZero& edge : edges)
+            {
+                if (!DT.dominates(llvm::BasicBlockEdge(edge.from, edge.to), CB.getParent()))
+                    continue;
+                if (edge.compared == size)
+                    return true;
+                if (isStoredBeforeSize &&
+                    DT.dominates(onlyStore, llvm::cast<llvm::Instruction>(edge.compared)))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         // snprintf and vsnprintf write at most the size they are given, terminator included:
         // nothing when it is zero and, otherwise, at least the first byte of the destination, a
         // character or the terminator. A call that fails writes that byte too with glibc, musl
         // and the C library of macOS; the standard does not say. How far they write beyond it
         // depends on the formatted text, which is not followed. With two sizes the call counts
-        // as a write of the destination, of no known byte: one that is not a constant, which
-        // may be zero, and one over INT_MAX, with which musl 1.2.3 fails before it writes
-        // anything.
+        // as a write of the destination, of no known byte: one that is not a constant and that
+        // no path proves to be zero, which may still be zero, and one over INT_MAX, with which
+        // musl 1.2.3 fails before it writes anything.
         static bool tryApplyBoundedFormatDeclarationWriteEffects(
             const llvm::CallBase& CB, const llvm::Function* callee,
             const TrackedObjectContext& tracked, const llvm::DataLayout& DL,
@@ -2250,12 +2401,15 @@ namespace ctrace::stack::analysis
             // INT_MAX, which is the same on the targets analyzed.
             constexpr std::uint64_t greatestSize = 0x7fffffff;
             const llvm::Value* dest = CB.getArgOperand(0);
-            const auto* sizeConst = llvm::dyn_cast<llvm::ConstantInt>(CB.getArgOperand(1));
+            const llvm::Value* size = CB.getArgOperand(1);
+            const auto* sizeConst = llvm::dyn_cast<llvm::ConstantInt>(size);
+            if (sizeConst ? sizeConst->isZero() : isSizeZeroAtCall(size, CB))
+                return true;
             if (!sizeConst || sizeConst->getValue().ugt(greatestSize))
             {
                 markPotentialWriteOnPointerOperand(dest, tracked, DL, writeSeen, currentSummary);
             }
-            else if (!sizeConst->isZero())
+            else
             {
                 const std::uint64_t firstByte = 1;
                 markKnownWriteOnPointerOperand(dest, tracked, DL, initialized, writeSeen,
