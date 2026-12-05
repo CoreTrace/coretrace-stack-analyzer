@@ -12,8 +12,10 @@ Notable changes are grouped by release. See [all releases](https://github.com/Co
   initialized, and reading it is no longer reported. The other bytes do not, as the formatted
   text decides how many are written: reading the last one, or sending the whole buffer to
   `write`, is still reported. A call with a size of zero writes nothing, and the report stays:
-  the size is a constant of zero, a local that was last given zero, or a variable that a
-  comparison leaves at zero on every path to the call.
+  the size is a constant of zero, or a variable that the stores and the comparisons on every
+  path to the call leave at zero. A function that gives its own size to such a call keeps that
+  in its summary: the buffer of a caller that gives it zero is reported too, in the same file
+  or in another one analyzed with it.
 - `ConstParameterNotModified` leaves the parameters of a function used as a callback as they
   are (#217). Such a function is called through a pointer to function, whose type sets the types
   of its parameters: the `const` that was suggested for them did not compile. This covers a
