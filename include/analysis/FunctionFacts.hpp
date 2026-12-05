@@ -9,6 +9,7 @@
 
 namespace llvm
 {
+    class Constant;
     class DominatorTree;
     class Function;
     class Instruction;
@@ -79,6 +80,15 @@ namespace ctrace::stack::analysis
         /// nothing. Loads of one pointer with one clobber read the same value; a clobber that
         /// stores to that pointer is the value they read.
         [[nodiscard]] const llvm::MemoryAccess* clobberingAccess(const llvm::LoadInst& load) const;
+
+        /// @brief Constant that @p load reads, when the write that last reaches its memory is
+        /// a store of a constant, or a memory intrinsic with a constant content, that covers
+        /// the whole value read.
+        ///
+        /// The write is the MemorySSA clobber of @p load, and what it gives the load is worked
+        /// out as GVN does (VNCoercion). Null when the clobber is anything else, a merge of
+        /// several writes included, or when it covers a part of the value only.
+        [[nodiscard]] const llvm::Constant* constantReadBy(const llvm::LoadInst& load) const;
 
         /// @brief Appends to @p loads the simple loads, of the stored type and from the stored
         /// pointer, that read exactly the value @p store writes.
