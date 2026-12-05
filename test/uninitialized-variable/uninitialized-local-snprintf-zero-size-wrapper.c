@@ -108,6 +108,20 @@ int writes_through_a_function_that_lowers_its_size(const char* user)
     return length;
 }
 
+// A function that adds to the size it was given writes with zero too.
+static int formats_user_and_more(char* out, size_t size, const char* user)
+{
+    return snprintf(out, size + 1, "user: %s", user);
+}
+
+int writes_through_a_function_that_adds_to_its_size(const char* user)
+{
+    char line[64];
+    int length = formats_user_and_more(line, 0, user);
+    puts(line);
+    return length;
+}
+
 // at line 20, column 1
 // [ !!Warn ] local variable 'line' is never initialized
 // ↳ declared without initializer and no definite write was found in this function
