@@ -41,6 +41,22 @@ int measures_where_the_size_given_is_zero(const char* user, size_t size)
     return length;
 }
 
+// A function that only lowers the size it was given still gives zero for zero.
+static int formats_user_within(char* out, size_t size, const char* user)
+{
+    if (size > 64)
+        size = 64;
+    return snprintf(out, size, "user: %s", user);
+}
+
+int measures_through_a_function_that_lowers_its_size(const char* user)
+{
+    char line[64];
+    int length = formats_user_within(line, 0, user);
+    puts(line);
+    return length;
+}
+
 // Next to them, a caller that gives a positive size, or one that only may be zero, gets a write.
 int writes_through_a_function(const char* user)
 {
@@ -84,6 +100,14 @@ int writes_through_a_function_that_sets_its_size(const char* user)
     return length;
 }
 
+int writes_through_a_function_that_lowers_its_size(const char* user)
+{
+    char line[64];
+    int length = formats_user_within(line, 128, user);
+    puts(line);
+    return length;
+}
+
 // at line 20, column 1
 // [ !!Warn ] local variable 'line' is never initialized
 // ↳ declared without initializer and no definite write was found in this function
@@ -93,5 +117,9 @@ int writes_through_a_function_that_sets_its_size(const char* user)
 // ↳ declared without initializer and no definite write was found in this function
 
 // at line 38, column 1
+// [ !!Warn ] local variable 'line' is never initialized
+// ↳ declared without initializer and no definite write was found in this function
+
+// at line 54, column 1
 // [ !!Warn ] local variable 'line' is never initialized
 // ↳ declared without initializer and no definite write was found in this function
