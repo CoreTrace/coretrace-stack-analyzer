@@ -30,7 +30,6 @@
 #include <llvm/IR/DataLayout.h>
 #include <llvm/IR/DebugInfo.h>
 #include <llvm/IR/DebugInfoMetadata.h>
-#include <llvm/IR/Dominators.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
@@ -2232,16 +2231,16 @@ namespace ctrace::stack::analysis
             return value;
         }
 
-        // The stores to the local that @load reads, when nothing else changes that local: its
-        // address is used by loads and by these stores alone, and each of them writes the whole
-        // value that @load reads, not a part of it. None otherwise.
-        static llvm::SmallVector<const llvm::StoreInst*, 2>
-        storesOfLocalReadBy(const llvm::LoadInst& load)
+        // Whether nothing but its stores changes the local that @load reads: the address of that
+        // local is used by loads and by stores alone, and each store writes the whole value
+        // that @load reads, not a part of it. @stores gets these stores.
+        static bool
+        collectStoresOfLocalReadBy(const llvm::LoadInst& load,
+                                   llvm::SmallVectorImpl<const llvm::StoreInst*>& stores)
         {
-            llvm::SmallVector<const llvm::StoreInst*, 2> stores;
             const auto* local = llvm::dyn_cast<llvm::AllocaInst>(load.getPointerOperand());
             if (!local || load.isVolatile())
-                return stores;
+                return false;
 
             for (const llvm::User* user : local->users())
             {
@@ -2252,141 +2251,168 @@ namespace ctrace::stack::analysis
                     store->getValueOperand() == local ||
                     store->getValueOperand()->getType() != load.getType())
                 {
-                    return {};
+                    return false;
                 }
                 stores.push_back(store);
             }
-            return stores;
+            return true;
         }
 
-        // An edge of a branch on which a comparison leaves @compared no value but zero.
-        struct EdgeWhereZero
+        // What is left of @values, those of the local that @load reads, on the edge from @pred
+        // to @succ: what the comparison of the branch that ends @pred does not rule out there.
+        // The comparison is one with a constant of what was loaded from that local, or of an
+        // extension of it, after the last store of the block.
+        static llvm::ConstantRange valuesOfLocalOnEdge(const llvm::LoadInst& load,
+                                                       const llvm::BasicBlock& pred,
+                                                       const llvm::BasicBlock& succ,
+                                                       const llvm::ConstantRange& values)
         {
-            const llvm::Value* compared = nullptr;
-            const llvm::BasicBlock* from = nullptr;
-            const llvm::BasicBlock* to = nullptr;
-        };
-
-        // Adds to @edges those of the branches on a comparison of @value, or of an extension of
-        // it, with a constant.
-        static void collectEdgesWhereZero(const llvm::Value* value,
-                                          llvm::SmallVectorImpl<EdgeWhereZero>& edges)
-        {
-            llvm::SmallVector<const llvm::Value*, 4> forms{value};
-            for (std::size_t i = 0; i < forms.size(); ++i)
+            const auto* branch = llvm::dyn_cast<llvm::BranchInst>(pred.getTerminator());
+            if (!branch || !branch->isConditional() ||
+                branch->getSuccessor(0) == branch->getSuccessor(1))
             {
-                for (const llvm::User* user : forms[i]->users())
-                {
-                    if (llvm::isa<llvm::ZExtInst>(user) || llvm::isa<llvm::SExtInst>(user))
-                    {
-                        forms.push_back(user);
-                        continue;
-                    }
-                    const auto* compare = llvm::dyn_cast<llvm::ICmpInst>(user);
-                    if (!compare)
-                        continue;
-                    // The comparison as it reads with the constant on its right.
-                    llvm::CmpInst::Predicate predicate = compare->getPredicate();
-                    const auto* bound = llvm::dyn_cast<llvm::ConstantInt>(compare->getOperand(1));
-                    if (!bound)
-                    {
-                        bound = llvm::dyn_cast<llvm::ConstantInt>(compare->getOperand(0));
-                        predicate = llvm::CmpInst::getSwappedPredicate(predicate);
-                    }
-                    if (!bound)
-                        continue;
+                return values;
+            }
+            const auto* compare = llvm::dyn_cast<llvm::ICmpInst>(branch->getCondition());
+            if (!compare)
+                return values;
 
-                    for (const llvm::User* compareUser : compare->users())
+            // The comparison that holds on this edge, with the constant on its right.
+            llvm::CmpInst::Predicate holds = branch->getSuccessor(0) == &succ
+                                                 ? compare->getPredicate()
+                                                 : compare->getInversePredicate();
+            const llvm::Value* compared = compare->getOperand(0);
+            const auto* bound = llvm::dyn_cast<llvm::ConstantInt>(compare->getOperand(1));
+            if (!bound)
+            {
+                compared = compare->getOperand(1);
+                bound = llvm::dyn_cast<llvm::ConstantInt>(compare->getOperand(0));
+                holds = llvm::CmpInst::getSwappedPredicate(holds);
+            }
+            if (!bound)
+                return values;
+
+            const auto* read = llvm::dyn_cast<llvm::LoadInst>(withoutExtension(compared));
+            if (!read || read->getParent() != &pred || read->isVolatile() ||
+                read->getPointerOperand() != load.getPointerOperand() ||
+                read->getType() != load.getType())
+            {
+                return values;
+            }
+            for (const llvm::Instruction* next = read->getNextNode(); next;
+                 next = next->getNextNode())
+            {
+                const auto* store = llvm::dyn_cast<llvm::StoreInst>(next);
+                if (store && store->getPointerOperand() == load.getPointerOperand())
+                    return values;
+            }
+
+            const llvm::ConstantRange left =
+                llvm::ConstantRange::makeExactICmpRegion(holds, bound->getValue());
+            if (read == compared)
+                return values.intersectWith(left);
+            // An extension is zero exactly when the value is: that is all it tells here.
+            if (left.isSingleElement() && left.getSingleElement()->isZero())
+            {
+                return values.intersectWith(
+                    llvm::ConstantRange(llvm::APInt::getZero(values.getBitWidth())));
+            }
+            return values;
+        }
+
+        // Whether the local that @load reads holds zero whenever @load runs. Its values are
+        // followed through the function: a store of a constant leaves that constant, any other
+        // store leaves any value, a branch on a comparison with a constant leaves on each edge
+        // what the comparison allows there, and the values that reach a block are those of all
+        // the edges that lead to it. A local that is not followed, see
+        // collectStoresOfLocalReadBy, is never known to be zero.
+        // ponytail: the values are computed again for each call; keep them by function and by
+        // local if this shows in a profile.
+        static bool isZeroWhenRead(const llvm::LoadInst& load)
+        {
+            const auto* type = llvm::dyn_cast<llvm::IntegerType>(load.getType());
+            llvm::SmallVector<const llvm::StoreInst*, 4> stores;
+            if (!type || !collectStoresOfLocalReadBy(load, stores))
+                return false;
+
+            const unsigned width = type->getBitWidth();
+            const llvm::Function& function = *load.getFunction();
+            llvm::DenseMap<const llvm::BasicBlock*, llvm::ConstantRange> atEnd;
+
+            // The local is declared without a value: it may hold any on entry.
+            const auto atStart = [&](const llvm::BasicBlock& block)
+            {
+                if (&block == &function.getEntryBlock())
+                    return llvm::ConstantRange::getFull(width);
+                llvm::ConstantRange values = llvm::ConstantRange::getEmpty(width);
+                for (const llvm::BasicBlock* pred : llvm::predecessors(&block))
+                {
+                    const auto known = atEnd.find(pred);
+                    if (known != atEnd.end())
                     {
-                        const auto* branch = llvm::dyn_cast<llvm::BranchInst>(compareUser);
-                        if (!branch || !branch->isConditional() ||
-                            branch->getSuccessor(0) == branch->getSuccessor(1))
-                        {
-                            continue;
-                        }
-                        for (const unsigned successor : {0u, 1u})
-                        {
-                            const llvm::ConstantRange left =
-                                llvm::ConstantRange::makeExactICmpRegion(
-                                    successor == 0 ? predicate
-                                                   : llvm::CmpInst::getInversePredicate(predicate),
-                                    bound->getValue());
-                            if (left.isSingleElement() && left.getSingleElement()->isZero())
-                            {
-                                edges.push_back(
-                                    {value, branch->getParent(), branch->getSuccessor(successor)});
-                            }
-                        }
+                        values = values.unionWith(
+                            valuesOfLocalOnEdge(load, *pred, block, known->second));
                     }
                 }
-            }
-        }
-
-        // Whether @size, the size given to the call @CB, is zero whenever the call runs. It is
-        // when it is read from a local whose last store, earlier in the block or the only one
-        // of the function, stores zero, or when every path to the call takes an edge on which a
-        // comparison leaves that same value zero. The same value is @size itself, or another
-        // load of the local it is read from, when that local is stored once and before both
-        // loads.
-        static bool isSizeZeroAtCall(const llvm::Value* size, const llvm::CallBase& CB)
-        {
-            size = withoutExtension(size);
-            // The uses of a constant are not all in this function.
-            if (!llvm::isa<llvm::Instruction>(size) && !llvm::isa<llvm::Argument>(size))
-                return false;
-            const auto* sizeLoad = llvm::dyn_cast<llvm::LoadInst>(size);
-            llvm::SmallVector<const llvm::StoreInst*, 2> stores;
-            if (sizeLoad)
-                stores = storesOfLocalReadBy(*sizeLoad);
-            const auto storesZero = [](const llvm::StoreInst* store)
-            {
-                const auto* stored = llvm::dyn_cast<llvm::ConstantInt>(store->getValueOperand());
-                return stored && stored->isZero();
+                return values;
             };
-            for (const llvm::Instruction* previous = sizeLoad ? sizeLoad->getPrevNode() : nullptr;
-                 previous; previous = previous->getPrevNode())
+            // The values after the stores of @block that come before @end, or after all of them.
+            const auto afterStores = [&](const llvm::BasicBlock& block, llvm::ConstantRange values,
+                                         const llvm::Instruction* end)
             {
-                if (llvm::is_contained(stores, previous))
-                    return storesZero(llvm::cast<llvm::StoreInst>(previous));
-            }
-            const llvm::StoreInst* onlyStore = stores.size() == 1 ? stores.front() : nullptr;
-
-            llvm::SmallVector<EdgeWhereZero, 4> edges;
-            collectEdgesWhereZero(size, edges);
-            if (onlyStore)
-            {
-                for (const llvm::User* user : onlyStore->getPointerOperand()->users())
+                // No path reaches the block yet.
+                if (values.isEmptySet())
+                    return values;
+                for (const llvm::Instruction& instruction : block)
                 {
-                    const auto* otherLoad = llvm::dyn_cast<llvm::LoadInst>(user);
-                    if (otherLoad && otherLoad != sizeLoad && !otherLoad->isVolatile() &&
-                        otherLoad->getType() == sizeLoad->getType())
+                    if (&instruction == end)
+                        break;
+                    const auto* store = llvm::dyn_cast<llvm::StoreInst>(&instruction);
+                    if (!store || store->getPointerOperand() != load.getPointerOperand())
+                        continue;
+                    const auto* stored =
+                        llvm::dyn_cast<llvm::ConstantInt>(store->getValueOperand());
+                    values = stored ? llvm::ConstantRange(stored->getValue())
+                                    : llvm::ConstantRange::getFull(width);
+                }
+                return values;
+            };
+
+            // The values of a block only grow from one round to the next. Rounds that do not
+            // settle them leave the local as not known.
+            constexpr unsigned greatestRounds = 16;
+            bool changed = true;
+            for (unsigned round = 0; changed && round < greatestRounds; ++round)
+            {
+                changed = false;
+                for (const llvm::BasicBlock& block : function)
+                {
+                    const llvm::ConstantRange values = afterStores(block, atStart(block), nullptr);
+                    const auto [known, isNew] = atEnd.try_emplace(&block, values);
+                    if (isNew ? !values.isEmptySet() : known->second != values)
                     {
-                        collectEdgesWhereZero(otherLoad, edges);
+                        known->second = values;
+                        changed = true;
                     }
                 }
             }
-            const bool isStoredZero = onlyStore && storesZero(onlyStore);
-            if (edges.empty() && !isStoredZero)
+            if (changed)
                 return false;
 
-            // Only read: the tree has no constructor from a const function.
-            const llvm::DominatorTree DT(const_cast<llvm::Function&>(*CB.getFunction()));
-            const bool isStoredBeforeSize = onlyStore && DT.dominates(onlyStore, sizeLoad);
-            if (isStoredZero && isStoredBeforeSize)
-                return true;
-            for (const EdgeWhereZero& edge : edges)
-            {
-                if (!DT.dominates(llvm::BasicBlockEdge(edge.from, edge.to), CB.getParent()))
-                    continue;
-                if (edge.compared == size)
-                    return true;
-                if (isStoredBeforeSize &&
-                    DT.dominates(onlyStore, llvm::cast<llvm::Instruction>(edge.compared)))
-                {
-                    return true;
-                }
-            }
-            return false;
+            const llvm::BasicBlock& block = *load.getParent();
+            const llvm::ConstantRange values = afterStores(block, atStart(block), &load);
+            return values.isSingleElement() && values.getSingleElement()->isZero();
+        }
+
+        // Whether @value is zero whenever it is computed: a constant of zero, or what is read
+        // from a local that holds zero there, extended or not.
+        static bool isProvenZero(const llvm::Value* value)
+        {
+            value = withoutExtension(value);
+            if (const auto* constant = llvm::dyn_cast<llvm::ConstantInt>(value))
+                return constant->isZero();
+            const auto* load = llvm::dyn_cast<llvm::LoadInst>(value);
+            return load && isZeroWhenRead(*load);
         }
 
         // snprintf and vsnprintf write at most the size they are given, terminator included:
@@ -2394,9 +2420,9 @@ namespace ctrace::stack::analysis
         // character or the terminator. A call that fails writes that byte too with glibc, musl
         // and the C library of macOS; the standard does not say. How far they write beyond it
         // depends on the formatted text, which is not followed. With two sizes the call counts
-        // as a write of the destination, of no known byte: one that is not a constant and that
-        // no path proves to be zero, which may still be zero, and one over INT_MAX, with which
-        // musl 1.2.3 fails before it writes anything.
+        // as a write of the destination, of no known byte: one that is not a constant and is
+        // not known to be zero, which may still be zero, and one over INT_MAX, with which musl
+        // 1.2.3 fails before it writes anything.
         static bool tryApplyBoundedFormatDeclarationWriteEffects(
             const llvm::CallBase& CB, const llvm::Function* callee,
             const TrackedObjectContext& tracked, const llvm::DataLayout& DL,
@@ -2418,9 +2444,9 @@ namespace ctrace::stack::analysis
             constexpr std::uint64_t greatestSize = 0x7fffffff;
             const llvm::Value* dest = CB.getArgOperand(0);
             const llvm::Value* size = CB.getArgOperand(1);
-            const auto* sizeConst = llvm::dyn_cast<llvm::ConstantInt>(size);
-            if (sizeConst ? sizeConst->isZero() : isSizeZeroAtCall(size, CB))
+            if (isProvenZero(size))
                 return true;
+            const auto* sizeConst = llvm::dyn_cast<llvm::ConstantInt>(size);
             if (!sizeConst || sizeConst->getValue().ugt(greatestSize))
             {
                 markPotentialWriteOnPointerOperand(dest, tracked, DL, writeSeen, currentSummary);
