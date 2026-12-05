@@ -1125,11 +1125,19 @@ namespace ctrace::stack::analysis
             }
         }
 
+        // Whether the edge from @pred to @succ proves more than @state, the state at the end of
+        // @pred; @refined is then that state with what the edge proves. Defined with the calls
+        // whose result it reads.
+        static bool refineStateOnEdge(const llvm::BasicBlock& pred, const llvm::BasicBlock& succ,
+                                      const TrackedObjectContext& tracked,
+                                      const llvm::DataLayout& DL, const InitRangeState& state,
+                                      InitRangeState& refined);
+
         static InitRangeState
         computeInState(const llvm::BasicBlock& BB, const llvm::BasicBlock* entryBlock,
                        const llvm::DenseMap<const llvm::BasicBlock*, bool>& reachable,
                        const llvm::DenseMap<const llvm::BasicBlock*, InitRangeState>& outState,
-                       const TrackedObjectContext& tracked)
+                       const TrackedObjectContext& tracked, const llvm::DataLayout& DL)
         {
             InitRangeState in = makeBottomState(tracked.objects.size());
             if (&BB == entryBlock)
@@ -1150,7 +1158,10 @@ namespace ctrace::stack::analysis
                     merged = makeBottomState(tracked.objects.size());
                     break;
                 }
-                meetMustState(merged, itOut->second);
+                InitRangeState onEdge;
+                const bool isRefined =
+                    refineStateOnEdge(*pred, BB, tracked, DL, itOut->second, onEdge);
+                meetMustState(merged, isRefined ? onEdge : itOut->second);
             }
 
             if (!havePred)
@@ -2225,7 +2236,8 @@ namespace ctrace::stack::analysis
         // The characters that every call with the literal @format prints before the terminator:
         // its plain characters and the least that each conversion prints. Zero as soon as one
         // conversion may make the call fail, since a call that fails may write the terminator
-        // alone, whatever its format begins with: the C library of macOS does. May fail, here, a
+        // alone, whatever its format begins with: the C library of macOS does. A call that
+        // @succeeded printed the least of these conversions too. May fail, here, a
         // wide character or string, which may have no encoding; a width, a precision or a string
         // of unknown length, with which the output may exceed INT_MAX; a string under a
         // precision, which fails on an incomplete multibyte character where glibc has its bug
@@ -2235,7 +2247,7 @@ namespace ctrace::stack::analysis
         // @nextArgument on, or null for a va_list.
         static std::uint64_t leastFormattedLength(llvm::StringRef format,
                                                   const llvm::CallBase* arguments,
-                                                  unsigned nextArgument)
+                                                  unsigned nextArgument, bool succeeded)
         {
             // What one conversion must be able to print (C17 7.21.6.1p15). A format, a width,
             // a precision and a literal within it cannot make the output exceed INT_MAX.
@@ -2290,7 +2302,8 @@ namespace ctrace::stack::analysis
                     return 0;
 
                 std::uint64_t printed = 0;
-                switch (format[i++])
+                const char conversion = format[i++];
+                switch (conversion)
                 {
                 // As many digits as the precision: none for a zero under a precision of zero.
                 case 'd':
@@ -2303,23 +2316,43 @@ namespace ctrace::stack::analysis
                 case 'X':
                     printed = hasPrecision ? precision : 1;
                     break;
+                // A wide character counts for nothing: that the null one prints a byte is not
+                // relied on.
                 case 'c':
-                    if (isLong)
+                    if (isLong && !succeeded)
                         return 0;
-                    printed = 1;
+                    printed = isLong ? 0 : 1;
                     break;
                 case 's':
                 {
                     llvm::StringRef text;
-                    if (isLong || hasPrecision || !arguments ||
-                        nextArgument >= arguments->arg_size() ||
-                        !llvm::getConstantStringInfo(arguments->getArgOperand(nextArgument),
-                                                     text) ||
-                        text.size() > greatestConversion)
-                    {
+                    const bool isLiteral =
+                        !isLong && !hasPrecision && arguments &&
+                        nextArgument < arguments->arg_size() &&
+                        llvm::getConstantStringInfo(arguments->getArgOperand(nextArgument), text) &&
+                        text.size() <= greatestConversion;
+                    if (!isLiteral && !succeeded)
                         return 0;
-                    }
-                    printed = text.size();
+                    printed = isLiteral ? text.size() : 0;
+                    break;
+                }
+                // "inf" and "nan" are the shortest, but for a zero printed as one digit.
+                case 'f':
+                case 'F':
+                case 'e':
+                case 'E':
+                case 'a':
+                case 'A':
+                case 'g':
+                case 'G':
+                {
+                    if (!succeeded)
+                        return 0;
+                    const bool isFixed = conversion == 'f' || conversion == 'F';
+                    const bool isShortest = conversion == 'g' || conversion == 'G';
+                    const bool mayBeOneDigit =
+                        isShortest || (isFixed && hasPrecision && precision == 0);
+                    printed = mayBeOneDigit ? 1 : 3;
                     break;
                 }
                 // A width or a precision taken from an argument ends here too.
@@ -2330,6 +2363,38 @@ namespace ctrace::stack::analysis
                 least += std::max(width, printed);
             }
             return least;
+        }
+
+        // INT_MAX, which is the same on the targets analyzed.
+        static constexpr std::uint64_t greatestBoundedFormatSize = 0x7fffffff;
+
+        static bool isBoundedFormatName(llvm::StringRef calleeName)
+        {
+            return calleeName == "snprintf" || calleeName == "snprintf_chk" ||
+                   calleeName == "vsnprintf" || calleeName == "vsnprintf_chk";
+        }
+
+        // The bytes that the call @CB to snprintf, vsnprintf or one of their fortified forms,
+        // @calleeName, writes from the start of its destination, within @size: those that every
+        // call writes or, with @returned, those of a call that succeeded and returned that much
+        // or more.
+        static std::uint64_t boundedFormatWrittenBytes(const llvm::CallBase& CB,
+                                                       llvm::StringRef calleeName,
+                                                       std::uint64_t size,
+                                                       std::optional<std::uint64_t> returned)
+        {
+            // The fortified forms take a flag and the size of the destination before it.
+            const unsigned formatIdx = calleeName.ends_with("_chk") ? 4 : 2;
+            std::uint64_t least = returned.value_or(0);
+            llvm::StringRef format;
+            if (formatIdx < CB.arg_size() &&
+                llvm::getConstantStringInfo(CB.getArgOperand(formatIdx), format))
+            {
+                const bool takesArguments = !calleeName.starts_with("v");
+                least = std::max(least, leastFormattedLength(format, takesArguments ? &CB : nullptr,
+                                                             formatIdx + 1, returned.has_value()));
+            }
+            return std::min(saturatingAdd(least, 1), size);
         }
 
         // snprintf and vsnprintf write at most the size they are given, terminator included:
@@ -2350,38 +2415,153 @@ namespace ctrace::stack::analysis
                 return false;
 
             const llvm::StringRef calleeName = normalizeDeclarationCalleeName(callee->getName());
-            const bool isSnprintfLike = calleeName == "snprintf" || calleeName == "snprintf_chk" ||
-                                        calleeName == "vsnprintf" || calleeName == "vsnprintf_chk";
-            if (!isSnprintfLike)
+            if (!isBoundedFormatName(calleeName))
                 return false;
             if (CB.arg_size() <= 2)
                 return false;
 
-            // INT_MAX, which is the same on the targets analyzed.
-            constexpr std::uint64_t greatestSize = 0x7fffffff;
             const llvm::Value* dest = CB.getArgOperand(0);
             const auto* sizeConst = llvm::dyn_cast<llvm::ConstantInt>(CB.getArgOperand(1));
-            if (!sizeConst || sizeConst->getValue().ugt(greatestSize))
+            if (!sizeConst || sizeConst->getValue().ugt(greatestBoundedFormatSize))
             {
                 markPotentialWriteOnPointerOperand(dest, tracked, DL, writeSeen, currentSummary);
             }
             else if (!sizeConst->isZero())
             {
-                // The fortified forms take a flag and the size of the destination before it.
-                const unsigned formatIdx = calleeName.ends_with("_chk") ? 4 : 2;
-                std::uint64_t least = 0;
-                llvm::StringRef format;
-                if (formatIdx < CB.arg_size() &&
-                    llvm::getConstantStringInfo(CB.getArgOperand(formatIdx), format))
-                {
-                    const bool takesArguments = !calleeName.starts_with("v");
-                    least =
-                        leastFormattedLength(format, takesArguments ? &CB : nullptr, formatIdx + 1);
-                }
-                const std::uint64_t alwaysWritten = std::min(least + 1, sizeConst->getZExtValue());
+                const std::uint64_t alwaysWritten = boundedFormatWrittenBytes(
+                    CB, calleeName, sizeConst->getZExtValue(), std::nullopt);
                 markKnownWriteOnPointerOperand(dest, tracked, DL, initialized, writeSeen,
                                                currentSummary, alwaysWritten);
             }
+            return true;
+        }
+
+        // The call to snprintf, vsnprintf or one of their fortified forms that @value is the
+        // result of: the call itself, or what is loaded from a local where that result was the
+        // last value stored, in the block of the load. The local is one whose address goes
+        // nowhere, which only a store to it changes. Sign extensions are looked through.
+        static const llvm::CallBase* boundedFormatCallOfResult(const llvm::Value* value)
+        {
+            const auto withoutSignExtension = [](const llvm::Value* extended)
+            {
+                while (const auto* extension = llvm::dyn_cast<llvm::SExtInst>(extended))
+                    extended = extension->getOperand(0);
+                return extended;
+            };
+
+            value = withoutSignExtension(value);
+            if (const auto* load = llvm::dyn_cast<llvm::LoadInst>(value))
+            {
+                const auto* slot = llvm::dyn_cast<llvm::AllocaInst>(load->getPointerOperand());
+                if (!slot)
+                    return nullptr;
+                for (const llvm::User* user : slot->users())
+                {
+                    const auto* store = llvm::dyn_cast<llvm::StoreInst>(user);
+                    const bool isStoreIntoIt = store && store->getPointerOperand() == slot &&
+                                               store->getValueOperand() != slot;
+                    if (!llvm::isa<llvm::LoadInst>(user) && !isStoreIntoIt)
+                        return nullptr;
+                }
+
+                value = nullptr;
+                for (const llvm::Instruction* previous = load->getPrevNode(); previous;
+                     previous = previous->getPrevNode())
+                {
+                    const auto* store = llvm::dyn_cast<llvm::StoreInst>(previous);
+                    if (!store || store->getPointerOperand() != slot)
+                        continue;
+                    if (store->getValueOperand()->getType() == load->getType())
+                        value = withoutSignExtension(store->getValueOperand());
+                    break;
+                }
+            }
+
+            const auto* call = llvm::dyn_cast_or_null<llvm::CallBase>(value);
+            const llvm::Function* callee = call ? directCallee(*call) : nullptr;
+            if (!callee || !callee->isDeclaration() ||
+                !isBoundedFormatName(normalizeDeclarationCalleeName(callee->getName())))
+            {
+                return nullptr;
+            }
+            return call;
+        }
+
+        // A branch on the result of snprintf proves, on the edge where that result is zero or
+        // more, that the call succeeded: it wrote what its format prints at least when no
+        // conversion fails, and as many characters as the result is known to be at least, with
+        // the terminator and within the size. An unsigned comparison proves it where the result
+        // is below a value that is not negative, as a negative result is above all of these.
+        static bool refineStateOnEdge(const llvm::BasicBlock& pred, const llvm::BasicBlock& succ,
+                                      const TrackedObjectContext& tracked,
+                                      const llvm::DataLayout& DL, const InitRangeState& state,
+                                      InitRangeState& refined)
+        {
+            const auto* branch = llvm::dyn_cast<llvm::BranchInst>(pred.getTerminator());
+            if (!branch || !branch->isConditional() ||
+                branch->getSuccessor(0) == branch->getSuccessor(1))
+            {
+                return false;
+            }
+            const auto* compare = llvm::dyn_cast<llvm::ICmpInst>(branch->getCondition());
+            if (!compare)
+                return false;
+
+            // The comparison that holds on this edge, with the constant on its right.
+            llvm::CmpInst::Predicate holds = branch->getSuccessor(0) == &succ
+                                                 ? compare->getPredicate()
+                                                 : compare->getInversePredicate();
+            const llvm::Value* result = compare->getOperand(0);
+            const auto* bound = llvm::dyn_cast<llvm::ConstantInt>(compare->getOperand(1));
+            if (!bound)
+            {
+                result = compare->getOperand(1);
+                bound = llvm::dyn_cast<llvm::ConstantInt>(compare->getOperand(0));
+                holds = llvm::CmpInst::getSwappedPredicate(holds);
+            }
+            if (!bound || bound->getBitWidth() > 64)
+                return false;
+
+            const std::int64_t limit = bound->getSExtValue();
+            std::int64_t atLeast = -1;
+            switch (holds)
+            {
+            case llvm::CmpInst::ICMP_SGT:
+                if (limit < std::numeric_limits<std::int64_t>::max())
+                    atLeast = limit + 1;
+                break;
+            case llvm::CmpInst::ICMP_SGE:
+            case llvm::CmpInst::ICMP_EQ:
+                atLeast = limit;
+                break;
+            case llvm::CmpInst::ICMP_ULT:
+            case llvm::CmpInst::ICMP_ULE:
+                if (limit >= 0)
+                    atLeast = 0;
+                break;
+            default:
+                break;
+            }
+            if (atLeast < 0)
+                return false;
+
+            const llvm::CallBase* call = boundedFormatCallOfResult(result);
+            if (!call || call->arg_size() <= 2)
+                return false;
+            const auto* sizeConst = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(1));
+            if (!sizeConst || sizeConst->isZero() ||
+                sizeConst->getValue().ugt(greatestBoundedFormatSize))
+            {
+                return false;
+            }
+
+            const llvm::StringRef calleeName =
+                normalizeDeclarationCalleeName(directCallee(*call)->getName());
+            const std::uint64_t written = boundedFormatWrittenBytes(
+                *call, calleeName, sizeConst->getZExtValue(), static_cast<std::uint64_t>(atLeast));
+            refined = state;
+            markKnownWriteOnPointerOperand(call->getArgOperand(0), tracked, DL, refined, nullptr,
+                                           nullptr, written);
             return true;
         }
 
@@ -3490,7 +3670,7 @@ namespace ctrace::stack::analysis
                         continue;
 
                     InitRangeState newIn =
-                        computeInState(BB, &F.getEntryBlock(), reachable, outState, tracked);
+                        computeInState(BB, &F.getEntryBlock(), reachable, outState, tracked, DL);
 
                     InitRangeState state = newIn;
                     if (fuseIssueCollection)
