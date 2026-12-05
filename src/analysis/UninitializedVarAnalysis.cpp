@@ -117,7 +117,10 @@ namespace ctrace::stack::analysis
             std::vector<PointerSlotWriteEffect> pointerSlotWrites;
             std::uint64_t hasUnknownReadBeforeWrite : 1 = false;
             std::uint64_t hasUnknownWrite : 1 = false;
-            std::uint64_t reservedFlags : 62 = 0;
+            // See UninitializedSummaryParamEffect::hasWriteSizedByParam.
+            std::uint64_t hasWriteSizedByParam : 1 = false;
+            std::uint64_t writeSizeParam : 16 = 0;
+            std::uint64_t reservedFlags : 45 = 0;
 
             bool operator==(const PointerParamEffectSummary& other) const
             {
@@ -125,12 +128,14 @@ namespace ctrace::stack::analysis
                        writeRanges == other.writeRanges &&
                        pointerSlotWrites == other.pointerSlotWrites &&
                        hasUnknownReadBeforeWrite == other.hasUnknownReadBeforeWrite &&
-                       hasUnknownWrite == other.hasUnknownWrite;
+                       hasUnknownWrite == other.hasUnknownWrite &&
+                       hasWriteSizedByParam == other.hasWriteSizedByParam &&
+                       writeSizeParam == other.writeSizeParam;
             }
 
             bool hasAnyEffect() const
             {
-                return hasUnknownReadBeforeWrite || hasUnknownWrite ||
+                return hasUnknownReadBeforeWrite || hasUnknownWrite || hasWriteSizedByParam ||
                        !readBeforeWriteRanges.empty() || !writeRanges.empty() ||
                        !pointerSlotWrites.empty();
             }
@@ -1354,6 +1359,24 @@ namespace ctrace::stack::analysis
             }
         }
 
+        // Records in @effect a write whose size is the parameter @sizeParam of the function.
+        // Sized by two parameters, or by one that the summary cannot name, the write is one of
+        // unknown size.
+        static void addWriteSizedByParam(PointerParamEffectSummary& effect, unsigned sizeParam)
+        {
+            constexpr unsigned greatestSizeParam = 0xffff;
+            if (effect.hasUnknownWrite)
+                return;
+            if (sizeParam > greatestSizeParam ||
+                (effect.hasWriteSizedByParam && effect.writeSizeParam != sizeParam))
+            {
+                effect.hasUnknownWrite = true;
+                return;
+            }
+            effect.hasWriteSizedByParam = true;
+            effect.writeSizeParam = sizeParam;
+        }
+
         static void mergeParamEffect(PointerParamEffectSummary& dst,
                                      const PointerParamEffectSummary& src)
         {
@@ -1366,6 +1389,8 @@ namespace ctrace::stack::analysis
                 addPointerSlotWriteEffect(dst, slotWrite.slotOffset, slotWrite.writeSizeBytes);
             }
             dst.hasUnknownReadBeforeWrite |= src.hasUnknownReadBeforeWrite;
+            if (src.hasWriteSizedByParam)
+                addWriteSizedByParam(dst, src.writeSizeParam);
             dst.hasUnknownWrite |= src.hasUnknownWrite;
         }
 
@@ -1444,6 +1469,8 @@ namespace ctrace::stack::analysis
                     }
                     dstEffect.hasUnknownReadBeforeWrite = srcEffect.hasUnknownReadBeforeWrite;
                     dstEffect.hasUnknownWrite = srcEffect.hasUnknownWrite;
+                    dstEffect.hasWriteSizedByParam = srcEffect.hasWriteSizedByParam;
+                    dstEffect.writeSizeParam = srcEffect.writeSizeParam;
                 }
 
                 trimTrailingEmptyParamEffects(summary);
@@ -1764,11 +1791,14 @@ namespace ctrace::stack::analysis
             }
         }
 
+        // With @sizedBy, the write is one whose size is that parameter of the function: it
+        // writes nothing when the parameter is zero, which the summary keeps for the callers.
         static void markPotentialWriteOnPointerOperand(const llvm::Value* ptrOperand,
                                                        const TrackedObjectContext& tracked,
                                                        const llvm::DataLayout& DL,
                                                        llvm::BitVector* writeSeen,
-                                                       FunctionSummary* currentSummary)
+                                                       FunctionSummary* currentSummary,
+                                                       const llvm::Argument* sizedBy = nullptr)
         {
             if (!ptrOperand || !ptrOperand->getType()->isPointerTy())
                 return;
@@ -1790,8 +1820,13 @@ namespace ctrace::stack::analysis
                 return;
             }
 
-            if (currentSummary && isParamObject(obj) && obj.param)
-                getParamEffect(*currentSummary, *obj.param).hasUnknownWrite = true;
+            if (!currentSummary || !isParamObject(obj) || !obj.param)
+                return;
+            PointerParamEffectSummary& effect = getParamEffect(*currentSummary, *obj.param);
+            if (sizedBy)
+                addWriteSizedByParam(effect, sizedBy->getArgNo());
+            else
+                effect.hasUnknownWrite = true;
         }
 
         static std::uint64_t inferWriteSizeFromPointerOperand(const llvm::Value* ptrOperand,
@@ -2415,6 +2450,22 @@ namespace ctrace::stack::analysis
             return load && isZeroWhenRead(*load);
         }
 
+        // The parameter of the function that @value is, unchanged: the parameter itself, what
+        // is read from a local that only ever holds it, or an extension of one of these, which
+        // is zero exactly when the parameter is. Null otherwise.
+        static const llvm::Argument* parameterThatIs(const llvm::Value* value)
+        {
+            value = withoutExtension(value);
+            if (const auto* load = llvm::dyn_cast<llvm::LoadInst>(value))
+            {
+                llvm::SmallVector<const llvm::StoreInst*, 4> stores;
+                if (!collectStoresOfLocalReadBy(*load, stores) || stores.size() != 1)
+                    return nullptr;
+                value = stores.front()->getValueOperand();
+            }
+            return llvm::dyn_cast<llvm::Argument>(value);
+        }
+
         // snprintf and vsnprintf write at most the size they are given, terminator included:
         // nothing when it is zero and, otherwise, at least the first byte of the destination, a
         // character or the terminator. A call that fails writes that byte too with glibc, musl
@@ -2422,7 +2473,8 @@ namespace ctrace::stack::analysis
         // depends on the formatted text, which is not followed. With two sizes the call counts
         // as a write of the destination, of no known byte: one that is not a constant and is
         // not known to be zero, which may still be zero, and one over INT_MAX, with which musl
-        // 1.2.3 fails before it writes anything.
+        // 1.2.3 fails before it writes anything. When the first is a parameter of the function,
+        // the summary keeps which one: a caller that gives zero for it gets no write.
         static bool tryApplyBoundedFormatDeclarationWriteEffects(
             const llvm::CallBase& CB, const llvm::Function* callee,
             const TrackedObjectContext& tracked, const llvm::DataLayout& DL,
@@ -2449,7 +2501,8 @@ namespace ctrace::stack::analysis
             const auto* sizeConst = llvm::dyn_cast<llvm::ConstantInt>(size);
             if (!sizeConst || sizeConst->getValue().ugt(greatestSize))
             {
-                markPotentialWriteOnPointerOperand(dest, tracked, DL, writeSeen, currentSummary);
+                markPotentialWriteOnPointerOperand(dest, tracked, DL, writeSeen, currentSummary,
+                                                   sizeConst ? nullptr : parameterThatIs(size));
             }
             else
             {
@@ -3037,9 +3090,30 @@ namespace ctrace::stack::analysis
                     }
                 }
 
-                if (writeWasUnknown && currentSummary && isParamObject(obj) && obj.param)
+                // A write sized by another argument writes nothing where that argument is zero.
+                // Where it is a parameter of this function, its summary keeps which one.
+                const llvm::Argument* sizedBy = nullptr;
+                if (!effect->hasUnknownWrite && effect->hasWriteSizedByParam)
                 {
-                    getParamEffect(*currentSummary, *obj.param).hasUnknownWrite = true;
+                    const llvm::Value* size = effect->writeSizeParam < callArgCount
+                                                  ? CB.getArgOperand(effect->writeSizeParam)
+                                                  : nullptr;
+                    if (!size || !isProvenZero(size))
+                    {
+                        wroteSomething = true;
+                        sizedBy = size ? parameterThatIs(size) : nullptr;
+                        writeWasUnknown = writeWasUnknown || !sizedBy;
+                    }
+                }
+
+                if (currentSummary && isParamObject(obj) && obj.param)
+                {
+                    PointerParamEffectSummary& current =
+                        getParamEffect(*currentSummary, *obj.param);
+                    if (writeWasUnknown)
+                        current.hasUnknownWrite = true;
+                    else if (sizedBy)
+                        addWriteSizedByParam(current, sizedBy->getArgNo());
                 }
 
                 if (wroteSomething && writeSeen && isAllocaObject(obj) &&
@@ -3880,6 +3954,8 @@ namespace ctrace::stack::analysis
                 }
                 dst.hasUnknownReadBeforeWrite = src.hasUnknownReadBeforeWrite;
                 dst.hasUnknownWrite = src.hasUnknownWrite;
+                dst.hasWriteSizedByParam = src.hasWriteSizedByParam;
+                dst.writeSizeParam = src.writeSizeParam;
             }
             trimTrailingEmptyParamEffects(out);
             out.complete = publicSummary.complete;
@@ -3912,6 +3988,10 @@ namespace ctrace::stack::analysis
                 }
                 exported.hasUnknownReadBeforeWrite = effect.hasUnknownReadBeforeWrite;
                 exported.hasUnknownWrite = effect.hasUnknownWrite;
+                // It counts when the write is not one of unknown size: left out otherwise.
+                exported.hasWriteSizedByParam =
+                    effect.hasWriteSizedByParam && !effect.hasUnknownWrite;
+                exported.writeSizeParam = exported.hasWriteSizedByParam ? effect.writeSizeParam : 0;
                 out.paramEffects.push_back(std::move(exported));
             }
 
@@ -3919,8 +3999,8 @@ namespace ctrace::stack::analysis
             {
                 const UninitializedSummaryParamEffect& tail = out.paramEffects.back();
                 if (tail.hasUnknownReadBeforeWrite || tail.hasUnknownWrite ||
-                    !tail.readBeforeWriteRanges.empty() || !tail.writeRanges.empty() ||
-                    !tail.pointerSlotWrites.empty())
+                    tail.hasWriteSizedByParam || !tail.readBeforeWriteRanges.empty() ||
+                    !tail.writeRanges.empty() || !tail.pointerSlotWrites.empty())
                 {
                     break;
                 }
@@ -3978,8 +4058,8 @@ namespace ctrace::stack::analysis
         static bool isEmptyPublicParamEffect(const UninitializedSummaryParamEffect& effect)
         {
             return !effect.hasUnknownReadBeforeWrite && !effect.hasUnknownWrite &&
-                   effect.readBeforeWriteRanges.empty() && effect.writeRanges.empty() &&
-                   effect.pointerSlotWrites.empty();
+                   !effect.hasWriteSizedByParam && effect.readBeforeWriteRanges.empty() &&
+                   effect.writeRanges.empty() && effect.pointerSlotWrites.empty();
         }
 
         static std::size_t effectivePublicParamEffectCount(const UninitializedSummaryFunction& fn)
@@ -4030,6 +4110,8 @@ namespace ctrace::stack::analysis
         {
             return lhs.hasUnknownReadBeforeWrite == rhs.hasUnknownReadBeforeWrite &&
                    lhs.hasUnknownWrite == rhs.hasUnknownWrite &&
+                   lhs.hasWriteSizedByParam == rhs.hasWriteSizedByParam &&
+                   lhs.writeSizeParam == rhs.writeSizeParam &&
                    rangesEqual(lhs.readBeforeWriteRanges, rhs.readBeforeWriteRanges) &&
                    rangesEqual(lhs.writeRanges, rhs.writeRanges) &&
                    pointerSlotWritesEqual(lhs.pointerSlotWrites, rhs.pointerSlotWrites);
@@ -4083,6 +4165,27 @@ namespace ctrace::stack::analysis
             if (src.hasUnknownWrite && !dst.hasUnknownWrite)
             {
                 dst.hasUnknownWrite = true;
+                changed = true;
+            }
+            // A write sized by a parameter gives way to one of unknown size, and so do two
+            // that are sized by different parameters.
+            if (dst.hasUnknownWrite)
+            {
+                changed |= dst.hasWriteSizedByParam;
+                dst.hasWriteSizedByParam = false;
+                dst.writeSizeParam = 0;
+            }
+            else if (src.hasWriteSizedByParam && !dst.hasWriteSizedByParam)
+            {
+                dst.hasWriteSizedByParam = true;
+                dst.writeSizeParam = src.writeSizeParam;
+                changed = true;
+            }
+            else if (src.hasWriteSizedByParam && dst.writeSizeParam != src.writeSizeParam)
+            {
+                dst.hasUnknownWrite = true;
+                dst.hasWriteSizedByParam = false;
+                dst.writeSizeParam = 0;
                 changed = true;
             }
             return changed;
