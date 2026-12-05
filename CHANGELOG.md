@@ -82,6 +82,22 @@ Notable changes are grouped by release. See [all releases](https://github.com/Co
 - Added an authors file and linked the repository documents from the README.
 - SARIF rules carry a title (`shortDescription`) and a description (`fullDescription`) instead
   of their id, and `describeRule` (`RuleCatalog.hpp`) gives them to programs linking the analyzer.
+- In a multi-file run, the inputs load at once and their sources compile in parallel: on at
+  most two workers when `--jobs` is left to the machine (the default, or `--jobs=auto`), and on
+  `min(N, 4)` with `--jobs=N`, as each compilation in progress holds its own memory. The other
+  phases use `--jobs` as before. Each compilation runs in its compile command's directory through
+  coretrace-compiler's `-working-directory`, instead of moving the whole process there under a
+  lock that let one source compile at a time. Compilations that pass `-mllvm`, `-mdebug-pass`,
+  `-mlimit-float-precision`, `-ftime-report` or `-fno-integrated-cc1` still run one at a time.
+  Under glibc, the memory the compilations freed is given back to the system once the inputs are
+  loaded. coretrace-compiler is updated to v0.13.0, which gives each compilation a working
+  directory of its own.
+- `--dump-ir` into a directory gives a file of its own to each of the inputs whose names are
+  one file there: `a/unit.c` and `b/unit.c` are each written to `unit.c.<suffix>.ll`, the
+  suffix coming from their path, whatever their order. They shared `unit.c.ll`, which the last
+  one loaded took. The other inputs keep `<file name>.ll`. Arguments that name one file, such
+  as `a/unit.c` and `./a/unit.c`, have one file, which the last of them, sorted, writes, once.
+  `--timing` logs each file written.
 
 ## v0.22.0
 

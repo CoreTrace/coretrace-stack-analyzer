@@ -4,7 +4,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <span>
 #include <string>
@@ -55,6 +57,16 @@ namespace ctrace::stack
         LL = 1
     };
 
+    // --dump-ir into a directory, for the inputs analyzed together: one of them writes each file.
+    struct DumpIRWriters
+    {
+        // The arguments that name the file of another argument, and leave its IR to that one.
+        std::set<std::string> left;
+        // The files written so far: an argument given twice writes its file once.
+        std::mutex mutex;
+        std::set<std::string> written;
+    };
+
     // Analysis configuration (mode + stack limit).
     struct AnalysisConfig
     {
@@ -85,6 +97,10 @@ namespace ctrace::stack
         // Max stacks and recursion over one call graph of the modules analyzed together, which
         // they were prepared for: the pipeline then leaves their IR as it is.
         std::shared_ptr<const analysis::GlobalStackFacts> globalStackFacts;
+        // --dump-ir into a directory: the file name, in that directory, of each input that would
+        // share <its file name>.ll with another one. An input that is not listed gets that name.
+        std::shared_ptr<const std::map<std::string, std::string>> dumpIRNames;
+        std::shared_ptr<DumpIRWriters> dumpIRWriters;
 
         std::vector<std::string> excludeDirs;
         std::vector<std::string> extraCompileArgs;
