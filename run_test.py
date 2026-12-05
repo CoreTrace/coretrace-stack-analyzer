@@ -2965,6 +2965,22 @@ def check_uninitialized_snprintf_sized_cross_tu() -> bool:
     )
 
 
+def check_uninitialized_snprintf_promoted_size() -> bool:
+    """
+    A size that mem2reg promoted to a register is followed as one that a local holds: the buffer is
+    reported as never initialized where a comparison leaves the size at zero on every path to the
+    call, and not where it leaves it positive.
+    """
+    return _check_cross_tu_rule(
+        "a size of snprintf held in a register, in IR that mem2reg promoted",
+        "uninitialized-variable",
+        "uninitialized-local-snprintf-zero-size-",
+        "UninitializedLocalVariable",
+        [("promoted", ["promoted.ll"], ["measures_where_size_is_zero_promoted"])],
+        [],
+    )
+
+
 def check_const_param_contract_message_across_files() -> bool:
     """
     #167: a pointer passed only to a function defined in another file, whose parameter points to
@@ -6147,6 +6163,7 @@ def main() -> int:
         check_uninitialized_cross_tu_no_effect,
         check_uninitialized_snprintf_cross_tu,
         check_uninitialized_snprintf_sized_cross_tu,
+        check_uninitialized_snprintf_promoted_size,
         check_const_param_cross_tu,
         check_const_param_contract_message_across_files,
         check_const_param_callback_cross_tu,
