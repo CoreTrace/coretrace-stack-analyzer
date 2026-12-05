@@ -2323,9 +2323,11 @@ namespace ctrace::stack::analysis
         }
 
         // Whether @size, the size given to the call @CB, is zero whenever the call runs. It is
-        // when every path to the call takes an edge on which a comparison leaves that same
-        // value zero. The same value is @size itself, or another load of the local it is read
-        // from, when that local is stored once and before both loads.
+        // when it is read from a local whose last store, earlier in the block or the only one
+        // of the function, stores zero, or when every path to the call takes an edge on which a
+        // comparison leaves that same value zero. The same value is @size itself, or another
+        // load of the local it is read from, when that local is stored once and before both
+        // loads.
         static bool isSizeZeroAtCall(const llvm::Value* size, const llvm::CallBase& CB)
         {
             size = withoutExtension(size);
@@ -2336,6 +2338,17 @@ namespace ctrace::stack::analysis
             llvm::SmallVector<const llvm::StoreInst*, 2> stores;
             if (sizeLoad)
                 stores = storesOfLocalReadBy(*sizeLoad);
+            const auto storesZero = [](const llvm::StoreInst* store)
+            {
+                const auto* stored = llvm::dyn_cast<llvm::ConstantInt>(store->getValueOperand());
+                return stored && stored->isZero();
+            };
+            for (const llvm::Instruction* previous = sizeLoad ? sizeLoad->getPrevNode() : nullptr;
+                 previous; previous = previous->getPrevNode())
+            {
+                if (llvm::is_contained(stores, previous))
+                    return storesZero(llvm::cast<llvm::StoreInst>(previous));
+            }
             const llvm::StoreInst* onlyStore = stores.size() == 1 ? stores.front() : nullptr;
 
             llvm::SmallVector<EdgeWhereZero, 4> edges;
@@ -2352,12 +2365,15 @@ namespace ctrace::stack::analysis
                     }
                 }
             }
-            if (edges.empty())
+            const bool isStoredZero = onlyStore && storesZero(onlyStore);
+            if (edges.empty() && !isStoredZero)
                 return false;
 
             // Only read: the tree has no constructor from a const function.
             const llvm::DominatorTree DT(const_cast<llvm::Function&>(*CB.getFunction()));
             const bool isStoredBeforeSize = onlyStore && DT.dominates(onlyStore, sizeLoad);
+            if (isStoredZero && isStoredBeforeSize)
+                return true;
             for (const EdgeWhereZero& edge : edges)
             {
                 if (!DT.dominates(llvm::BasicBlockEdge(edge.from, edge.to), CB.getParent()))
