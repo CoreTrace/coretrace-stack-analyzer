@@ -2360,10 +2360,13 @@ namespace ctrace::stack::analysis
         // store leaves any value, a branch on a comparison with a constant leaves on each edge
         // what the comparison allows there, and the values that reach a block are those of all
         // the edges that lead to it. A local that is not followed, see
-        // collectStoresOfLocalReadBy, is never known to be zero.
+        // collectStoresOfLocalReadBy, is never known to be zero. With @zeroParameter, the
+        // question is whether it holds zero whenever that parameter of the function is zero: a
+        // store of the parameter then leaves zero.
         // ponytail: the values are computed again for each call; keep them by function and by
         // local if this shows in a profile.
-        static bool isZeroWhenRead(const llvm::LoadInst& load)
+        static bool isZeroWhenRead(const llvm::LoadInst& load,
+                                   const llvm::Argument* zeroParameter = nullptr)
         {
             const auto* type = llvm::dyn_cast<llvm::IntegerType>(load.getType());
             llvm::SmallVector<const llvm::StoreInst*, 4> stores;
@@ -2405,10 +2408,13 @@ namespace ctrace::stack::analysis
                     const auto* store = llvm::dyn_cast<llvm::StoreInst>(&instruction);
                     if (!store || store->getPointerOperand() != load.getPointerOperand())
                         continue;
-                    const auto* stored =
-                        llvm::dyn_cast<llvm::ConstantInt>(store->getValueOperand());
-                    values = stored ? llvm::ConstantRange(stored->getValue())
-                                    : llvm::ConstantRange::getFull(width);
+                    const llvm::Value* written = store->getValueOperand();
+                    if (const auto* stored = llvm::dyn_cast<llvm::ConstantInt>(written))
+                        values = llvm::ConstantRange(stored->getValue());
+                    else if (zeroParameter && written == zeroParameter)
+                        values = llvm::ConstantRange(llvm::APInt::getZero(width));
+                    else
+                        values = llvm::ConstantRange::getFull(width);
                 }
                 return values;
             };
@@ -2450,20 +2456,25 @@ namespace ctrace::stack::analysis
             return load && isZeroWhenRead(*load);
         }
 
-        // The parameter of the function that @value is, unchanged: the parameter itself, what
-        // is read from a local that only ever holds it, or an extension of one of these, which
-        // is zero exactly when the parameter is. Null otherwise.
-        static const llvm::Argument* parameterThatIs(const llvm::Value* value)
+        // The parameter of the function that leaves @value at zero whenever it is zero itself:
+        // @value is that parameter, or is read from a local that holds zero then, extended or
+        // not. Null when there is none.
+        static const llvm::Argument* parameterThatZeroes(const llvm::Value* value)
         {
             value = withoutExtension(value);
-            if (const auto* load = llvm::dyn_cast<llvm::LoadInst>(value))
+            if (const auto* parameter = llvm::dyn_cast<llvm::Argument>(value))
+                return parameter;
+            const auto* load = llvm::dyn_cast<llvm::LoadInst>(value);
+            llvm::SmallVector<const llvm::StoreInst*, 4> stores;
+            if (!load || !collectStoresOfLocalReadBy(*load, stores))
+                return nullptr;
+            for (const llvm::StoreInst* store : stores)
             {
-                llvm::SmallVector<const llvm::StoreInst*, 4> stores;
-                if (!collectStoresOfLocalReadBy(*load, stores) || stores.size() != 1)
-                    return nullptr;
-                value = stores.front()->getValueOperand();
+                const auto* parameter = llvm::dyn_cast<llvm::Argument>(store->getValueOperand());
+                if (parameter && isZeroWhenRead(*load, parameter))
+                    return parameter;
             }
-            return llvm::dyn_cast<llvm::Argument>(value);
+            return nullptr;
         }
 
         // snprintf and vsnprintf write at most the size they are given, terminator included:
@@ -2473,8 +2484,9 @@ namespace ctrace::stack::analysis
         // depends on the formatted text, which is not followed. With two sizes the call counts
         // as a write of the destination, of no known byte: one that is not a constant and is
         // not known to be zero, which may still be zero, and one over INT_MAX, with which musl
-        // 1.2.3 fails before it writes anything. When the first is a parameter of the function,
-        // the summary keeps which one: a caller that gives zero for it gets no write.
+        // 1.2.3 fails before it writes anything. When the first is zero whenever a parameter of
+        // the function is, the summary keeps which one: a caller that gives zero for it gets no
+        // write.
         static bool tryApplyBoundedFormatDeclarationWriteEffects(
             const llvm::CallBase& CB, const llvm::Function* callee,
             const TrackedObjectContext& tracked, const llvm::DataLayout& DL,
@@ -2502,7 +2514,7 @@ namespace ctrace::stack::analysis
             if (!sizeConst || sizeConst->getValue().ugt(greatestSize))
             {
                 markPotentialWriteOnPointerOperand(dest, tracked, DL, writeSeen, currentSummary,
-                                                   sizeConst ? nullptr : parameterThatIs(size));
+                                                   sizeConst ? nullptr : parameterThatZeroes(size));
             }
             else
             {
@@ -3101,7 +3113,7 @@ namespace ctrace::stack::analysis
                     if (!size || !isProvenZero(size))
                     {
                         wroteSomething = true;
-                        sizedBy = size ? parameterThatIs(size) : nullptr;
+                        sizedBy = size ? parameterThatZeroes(size) : nullptr;
                         writeWasUnknown = writeWasUnknown || !sizedBy;
                     }
                 }
