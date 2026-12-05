@@ -26,6 +26,8 @@ FILLED = [
     UNINITIALIZED / "uninitialized-local-snprintf-zero-size-on-path.c",
     UNINITIALIZED / "uninitialized-local-snprintf-zero-size-local.c",
     UNINITIALIZED / "uninitialized-local-snprintf-zero-size-wrapper.c",
+    UNINITIALIZED / "uninitialized-local-snprintf-zero-size-field.c",
+    UNINITIALIZED / "uninitialized-local-snprintf-zero-size-computed.c",
     SECURITY / "format-string" / "02_format_string.c",
     SECURITY / "command-injection" / "08_command_injection.c",
 ]
@@ -56,6 +58,8 @@ def main():
     new["check_uninitialized_snprintf_cross_tu"] = run_test.check_uninitialized_snprintf_cross_tu()
     new["check_uninitialized_snprintf_sized_cross_tu"] = (
         run_test.check_uninitialized_snprintf_sized_cross_tu())
+    new["check_uninitialized_snprintf_promoted_size"] = (
+        run_test.check_uninitialized_snprintf_promoted_size())
     kept = {path.name: fixture(path) for path in STILL_REPORTED}
 
     print("with %s:" % analyzer)
