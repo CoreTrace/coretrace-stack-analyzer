@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "analysis/UninitializedVarAnalysis.hpp"
+#include "analysis/FunctionFacts.hpp"
 #include "analysis/ParameterDebugBinding.hpp"
 #include "analysis/AnalyzerUtils.hpp"
+#include "analysis/PromotedValues.hpp"
 
 #include <algorithm>
 #include <array>
@@ -9,6 +11,7 @@
 #include <cctype>
 #include <cstdint>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -25,7 +28,6 @@
 #include <llvm/BinaryFormat/Dwarf.h>
 #include <llvm/IR/Argument.h>
 #include <llvm/IR/CFG.h>
-#include <llvm/IR/ConstantRange.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DataLayout.h>
 #include <llvm/IR/DebugInfo.h>
@@ -82,11 +84,98 @@ namespace ctrace::stack::analysis
             std::uint64_t reservedFlags : 63 = 0;
         };
 
+        // The value that @value extends, which is zero exactly when @value is.
+        static const llvm::Value* withoutExtension(const llvm::Value* value)
+        {
+            while (llvm::isa<llvm::ZExtInst>(value) || llvm::isa<llvm::SExtInst>(value))
+                value = llvm::cast<llvm::CastInst>(value)->getOperand(0);
+            return value;
+        }
+
+        // What the analysis asks about the values of a function, answered by LLVM's analyses:
+        // ScalarEvolution on a copy of the module where the locals live in registers
+        // (PromotedValues) and, for a value that stays in memory, the write that last reaches
+        // its load (FunctionFacts). Each is built on the first question that needs it.
+        class ValueFacts final
+        {
+          public:
+            ValueFacts(const llvm::Function& function,
+                       const std::function<PromotedValues&()>& promotedValues)
+                : function_(function), promotedValues_(promotedValues)
+            {
+            }
+
+            // Whether @value is zero wherever @at runs.
+            bool isZeroAt(const llvm::Instruction& at, const llvm::Value* value) const
+            {
+                value = withoutExtension(value);
+                if (const auto* constant = llvm::dyn_cast<llvm::ConstantInt>(value))
+                    return constant->isZero();
+                if (!value->getType()->isIntegerTy())
+                    return false;
+                if (promotedValues_().provesWithin(at, *value, 0, 1))
+                    return true;
+
+                const auto* load = llvm::dyn_cast<llvm::LoadInst>(value);
+                if (!load)
+                    return false;
+                // Only read: FunctionFacts takes a mutable function for the analyses it builds.
+                if (!memory_)
+                    memory_ =
+                        std::make_unique<FunctionFacts>(const_cast<llvm::Function&>(function_));
+                const auto* read =
+                    llvm::dyn_cast_or_null<llvm::ConstantInt>(memory_->constantReadBy(*load));
+                return read && read->isZero();
+            }
+
+            // The parameter of the function that leaves @value at zero, wherever @at runs,
+            // whenever it is zero itself. Null when there is none.
+            const llvm::Argument* parameterThatZeroes(const llvm::Instruction& at,
+                                                      const llvm::Value* value) const
+            {
+                value = withoutExtension(value);
+                if (llvm::isa<llvm::Constant>(value) || !value->getType()->isIntegerTy())
+                    return nullptr;
+                return promotedValues_().parameterThatZeroes(at, *value);
+            }
+
+          private:
+            const llvm::Function& function_;
+            const std::function<PromotedValues&()>& promotedValues_;
+            mutable std::unique_ptr<FunctionFacts> memory_;
+        };
+
+        // The promoted copy of a module, made on the first question about its values.
+        struct LazyPromotedValues final
+        {
+            explicit LazyPromotedValues(const llvm::Module& module)
+                : get(
+                      [this, &module]() -> PromotedValues&
+                      {
+                          if (!promoted)
+                          {
+                              promoted = std::make_unique<PromotedValues>(
+                                  module, [](const llvm::Function&) { return true; });
+                          }
+                          return *promoted;
+                      })
+            {
+            }
+
+            LazyPromotedValues(const LazyPromotedValues&) = delete;
+            LazyPromotedValues& operator=(const LazyPromotedValues&) = delete;
+
+            mutable std::unique_ptr<PromotedValues> promoted;
+            std::function<PromotedValues&()> get;
+        };
+
         struct TrackedObjectContext
         {
             std::vector<TrackedMemoryObject> objects;
             llvm::DenseMap<const llvm::AllocaInst*, unsigned> allocaIndex;
             llvm::DenseMap<const llvm::Argument*, unsigned> paramIndex;
+            // Set for the whole analysis of the function.
+            const ValueFacts* values = nullptr;
         };
 
         struct MemoryAccess
@@ -2258,235 +2347,16 @@ namespace ctrace::stack::analysis
             return true;
         }
 
-        // The value that @value extends, which is zero exactly when @value is.
-        static const llvm::Value* withoutExtension(const llvm::Value* value)
-        {
-            while (llvm::isa<llvm::ZExtInst>(value) || llvm::isa<llvm::SExtInst>(value))
-                value = llvm::cast<llvm::CastInst>(value)->getOperand(0);
-            return value;
-        }
-
-        // Whether nothing but its stores changes the local that @load reads: the address of that
-        // local is used by loads and by stores alone, and each store writes the whole value
-        // that @load reads, not a part of it. @stores gets these stores.
-        static bool
-        collectStoresOfLocalReadBy(const llvm::LoadInst& load,
-                                   llvm::SmallVectorImpl<const llvm::StoreInst*>& stores)
-        {
-            const auto* local = llvm::dyn_cast<llvm::AllocaInst>(load.getPointerOperand());
-            if (!local || load.isVolatile())
-                return false;
-
-            for (const llvm::User* user : local->users())
-            {
-                if (llvm::isa<llvm::LoadInst>(user))
-                    continue;
-                const auto* store = llvm::dyn_cast<llvm::StoreInst>(user);
-                if (!store || store->getPointerOperand() != local ||
-                    store->getValueOperand() == local ||
-                    store->getValueOperand()->getType() != load.getType())
-                {
-                    return false;
-                }
-                stores.push_back(store);
-            }
-            return true;
-        }
-
-        // What is left of @values, those of the local that @load reads, on the edge from @pred
-        // to @succ: what the comparison of the branch that ends @pred does not rule out there.
-        // The comparison is one with a constant of what was loaded from that local, or of an
-        // extension of it, after the last store of the block.
-        static llvm::ConstantRange valuesOfLocalOnEdge(const llvm::LoadInst& load,
-                                                       const llvm::BasicBlock& pred,
-                                                       const llvm::BasicBlock& succ,
-                                                       const llvm::ConstantRange& values)
-        {
-            const auto* branch = llvm::dyn_cast<llvm::BranchInst>(pred.getTerminator());
-            if (!branch || !branch->isConditional() ||
-                branch->getSuccessor(0) == branch->getSuccessor(1))
-            {
-                return values;
-            }
-            const auto* compare = llvm::dyn_cast<llvm::ICmpInst>(branch->getCondition());
-            if (!compare)
-                return values;
-
-            // The comparison that holds on this edge, with the constant on its right.
-            llvm::CmpInst::Predicate holds = branch->getSuccessor(0) == &succ
-                                                 ? compare->getPredicate()
-                                                 : compare->getInversePredicate();
-            const llvm::Value* compared = compare->getOperand(0);
-            const auto* bound = llvm::dyn_cast<llvm::ConstantInt>(compare->getOperand(1));
-            if (!bound)
-            {
-                compared = compare->getOperand(1);
-                bound = llvm::dyn_cast<llvm::ConstantInt>(compare->getOperand(0));
-                holds = llvm::CmpInst::getSwappedPredicate(holds);
-            }
-            if (!bound)
-                return values;
-
-            const auto* read = llvm::dyn_cast<llvm::LoadInst>(withoutExtension(compared));
-            if (!read || read->getParent() != &pred || read->isVolatile() ||
-                read->getPointerOperand() != load.getPointerOperand() ||
-                read->getType() != load.getType())
-            {
-                return values;
-            }
-            for (const llvm::Instruction* next = read->getNextNode(); next;
-                 next = next->getNextNode())
-            {
-                const auto* store = llvm::dyn_cast<llvm::StoreInst>(next);
-                if (store && store->getPointerOperand() == load.getPointerOperand())
-                    return values;
-            }
-
-            const llvm::ConstantRange left =
-                llvm::ConstantRange::makeExactICmpRegion(holds, bound->getValue());
-            if (read == compared)
-                return values.intersectWith(left);
-            // An extension is zero exactly when the value is: that is all it tells here.
-            if (left.isSingleElement() && left.getSingleElement()->isZero())
-            {
-                return values.intersectWith(
-                    llvm::ConstantRange(llvm::APInt::getZero(values.getBitWidth())));
-            }
-            return values;
-        }
-
-        // Whether the local that @load reads holds zero whenever @load runs. Its values are
-        // followed through the function: a store of a constant leaves that constant, any other
-        // store leaves any value, a branch on a comparison with a constant leaves on each edge
-        // what the comparison allows there, and the values that reach a block are those of all
-        // the edges that lead to it. A local that is not followed, see
-        // collectStoresOfLocalReadBy, is never known to be zero. With @zeroParameter, the
-        // question is whether it holds zero whenever that parameter of the function is zero: a
-        // store of the parameter then leaves zero.
-        // ponytail: the values are computed again for each call; keep them by function and by
-        // local if this shows in a profile.
-        static bool isZeroWhenRead(const llvm::LoadInst& load,
-                                   const llvm::Argument* zeroParameter = nullptr)
-        {
-            const auto* type = llvm::dyn_cast<llvm::IntegerType>(load.getType());
-            llvm::SmallVector<const llvm::StoreInst*, 4> stores;
-            if (!type || !collectStoresOfLocalReadBy(load, stores))
-                return false;
-
-            const unsigned width = type->getBitWidth();
-            const llvm::Function& function = *load.getFunction();
-            llvm::DenseMap<const llvm::BasicBlock*, llvm::ConstantRange> atEnd;
-
-            // The local is declared without a value: it may hold any on entry.
-            const auto atStart = [&](const llvm::BasicBlock& block)
-            {
-                if (&block == &function.getEntryBlock())
-                    return llvm::ConstantRange::getFull(width);
-                llvm::ConstantRange values = llvm::ConstantRange::getEmpty(width);
-                for (const llvm::BasicBlock* pred : llvm::predecessors(&block))
-                {
-                    const auto known = atEnd.find(pred);
-                    if (known != atEnd.end())
-                    {
-                        values = values.unionWith(
-                            valuesOfLocalOnEdge(load, *pred, block, known->second));
-                    }
-                }
-                return values;
-            };
-            // The values after the stores of @block that come before @end, or after all of them.
-            const auto afterStores = [&](const llvm::BasicBlock& block, llvm::ConstantRange values,
-                                         const llvm::Instruction* end)
-            {
-                // No path reaches the block yet.
-                if (values.isEmptySet())
-                    return values;
-                for (const llvm::Instruction& instruction : block)
-                {
-                    if (&instruction == end)
-                        break;
-                    const auto* store = llvm::dyn_cast<llvm::StoreInst>(&instruction);
-                    if (!store || store->getPointerOperand() != load.getPointerOperand())
-                        continue;
-                    const llvm::Value* written = store->getValueOperand();
-                    if (const auto* stored = llvm::dyn_cast<llvm::ConstantInt>(written))
-                        values = llvm::ConstantRange(stored->getValue());
-                    else if (zeroParameter && written == zeroParameter)
-                        values = llvm::ConstantRange(llvm::APInt::getZero(width));
-                    else
-                        values = llvm::ConstantRange::getFull(width);
-                }
-                return values;
-            };
-
-            // The values of a block only grow from one round to the next. Rounds that do not
-            // settle them leave the local as not known.
-            constexpr unsigned greatestRounds = 16;
-            bool changed = true;
-            for (unsigned round = 0; changed && round < greatestRounds; ++round)
-            {
-                changed = false;
-                for (const llvm::BasicBlock& block : function)
-                {
-                    const llvm::ConstantRange values = afterStores(block, atStart(block), nullptr);
-                    const auto [known, isNew] = atEnd.try_emplace(&block, values);
-                    if (isNew ? !values.isEmptySet() : known->second != values)
-                    {
-                        known->second = values;
-                        changed = true;
-                    }
-                }
-            }
-            if (changed)
-                return false;
-
-            const llvm::BasicBlock& block = *load.getParent();
-            const llvm::ConstantRange values = afterStores(block, atStart(block), &load);
-            return values.isSingleElement() && values.getSingleElement()->isZero();
-        }
-
-        // Whether @value is zero whenever it is computed: a constant of zero, or what is read
-        // from a local that holds zero there, extended or not.
-        static bool isProvenZero(const llvm::Value* value)
-        {
-            value = withoutExtension(value);
-            if (const auto* constant = llvm::dyn_cast<llvm::ConstantInt>(value))
-                return constant->isZero();
-            const auto* load = llvm::dyn_cast<llvm::LoadInst>(value);
-            return load && isZeroWhenRead(*load);
-        }
-
-        // The parameter of the function that leaves @value at zero whenever it is zero itself:
-        // @value is that parameter, or is read from a local that holds zero then, extended or
-        // not. Null when there is none.
-        static const llvm::Argument* parameterThatZeroes(const llvm::Value* value)
-        {
-            value = withoutExtension(value);
-            if (const auto* parameter = llvm::dyn_cast<llvm::Argument>(value))
-                return parameter;
-            const auto* load = llvm::dyn_cast<llvm::LoadInst>(value);
-            llvm::SmallVector<const llvm::StoreInst*, 4> stores;
-            if (!load || !collectStoresOfLocalReadBy(*load, stores))
-                return nullptr;
-            for (const llvm::StoreInst* store : stores)
-            {
-                const auto* parameter = llvm::dyn_cast<llvm::Argument>(store->getValueOperand());
-                if (parameter && isZeroWhenRead(*load, parameter))
-                    return parameter;
-            }
-            return nullptr;
-        }
-
         // snprintf and vsnprintf write at most the size they are given, terminator included:
         // nothing when it is zero and, otherwise, at least the first byte of the destination, a
         // character or the terminator. A call that fails writes that byte too with glibc, musl
         // and the C library of macOS; the standard does not say. How far they write beyond it
         // depends on the formatted text, which is not followed. With two sizes the call counts
         // as a write of the destination, of no known byte: one that is not a constant and is
-        // not known to be zero, which may still be zero, and one over INT_MAX, with which musl
-        // 1.2.3 fails before it writes anything. When the first is zero whenever a parameter of
-        // the function is, the summary keeps which one: a caller that gives zero for it gets no
-        // write.
+        // not known to be zero where the call runs (ValueFacts), which may still be zero, and
+        // one over INT_MAX, with which musl 1.2.3 fails before it writes anything. When the
+        // first is zero whenever a parameter of the function is, the summary keeps which one:
+        // a caller that gives zero for it gets no write.
         static bool tryApplyBoundedFormatDeclarationWriteEffects(
             const llvm::CallBase& CB, const llvm::Function* callee,
             const TrackedObjectContext& tracked, const llvm::DataLayout& DL,
@@ -2508,13 +2378,14 @@ namespace ctrace::stack::analysis
             constexpr std::uint64_t greatestSize = 0x7fffffff;
             const llvm::Value* dest = CB.getArgOperand(0);
             const llvm::Value* size = CB.getArgOperand(1);
-            if (isProvenZero(size))
+            if (tracked.values->isZeroAt(CB, size))
                 return true;
             const auto* sizeConst = llvm::dyn_cast<llvm::ConstantInt>(size);
             if (!sizeConst || sizeConst->getValue().ugt(greatestSize))
             {
-                markPotentialWriteOnPointerOperand(dest, tracked, DL, writeSeen, currentSummary,
-                                                   sizeConst ? nullptr : parameterThatZeroes(size));
+                markPotentialWriteOnPointerOperand(
+                    dest, tracked, DL, writeSeen, currentSummary,
+                    sizeConst ? nullptr : tracked.values->parameterThatZeroes(CB, size));
             }
             else
             {
@@ -3110,10 +2981,10 @@ namespace ctrace::stack::analysis
                     const llvm::Value* size = effect->writeSizeParam < callArgCount
                                                   ? CB.getArgOperand(effect->writeSizeParam)
                                                   : nullptr;
-                    if (!size || !isProvenZero(size))
+                    if (!size || !tracked.values->isZeroAt(CB, size))
                     {
                         wroteSomething = true;
-                        sizedBy = size ? parameterThatZeroes(size) : nullptr;
+                        sizedBy = size ? tracked.values->parameterThatZeroes(CB, size) : nullptr;
                         writeWasUnknown = writeWasUnknown || !sizedBy;
                     }
                 }
@@ -3544,12 +3415,15 @@ namespace ctrace::stack::analysis
                                     const ExternalSummaryMapByName* externalSummariesByName,
                                     const CalleeSymbolNameMap* calleeSymbolNames,
                                     unsigned fixpointIterationLimit, FunctionSummary* outSummary,
-                                    std::vector<UninitializedLocalReadIssue>* outIssues)
+                                    std::vector<UninitializedLocalReadIssue>* outIssues,
+                                    const std::function<PromotedValues&()>& promotedValues)
         {
             TrackedObjectContext tracked;
             collectTrackedObjects(F, DL, tracked);
             if (tracked.objects.empty())
                 return;
+            const ValueFacts values(F, promotedValues);
+            tracked.values = &values;
 
             const unsigned trackedCount = static_cast<unsigned>(tracked.objects.size());
 
@@ -3799,7 +3673,8 @@ namespace ctrace::stack::analysis
         static FunctionSummaryMap computeFunctionSummaries(
             llvm::Module& mod, const std::function<bool(const llvm::Function&)>& shouldAnalyze,
             const ExternalSummaryMapByName* externalSummariesByName,
-            const CalleeSymbolNameMap* calleeSymbolNames, unsigned fixpointIterationLimit)
+            const CalleeSymbolNameMap* calleeSymbolNames, unsigned fixpointIterationLimit,
+            const std::function<PromotedValues&()>& promotedValues)
         {
             FunctionSummaryMap summaries;
             llvm::SmallVector<const llvm::Function*, 64> analysisFunctions;
@@ -3852,7 +3727,8 @@ namespace ctrace::stack::analysis
 
                     FunctionSummary next = makeEmptySummary(*func);
                     analyzeFunction(*func, mod.getDataLayout(), summaries, externalSummariesByName,
-                                    calleeSymbolNames, fixpointIterationLimit, &next, nullptr);
+                                    calleeSymbolNames, fixpointIterationLimit, &next, nullptr,
+                                    promotedValues);
                     FunctionSummary& cur = summaries[func];
                     if (!(cur == next))
                     {
@@ -4336,8 +4212,10 @@ namespace ctrace::stack::analysis
         {
             externalMap = &preparedExternal->opaque->summariesByName;
         }
-        FunctionSummaryMap summaries = computeFunctionSummaries(
-            mod, shouldSummarize, externalMap, calleeSymbolNames, fixpointIterationLimit);
+        const LazyPromotedValues promotedValues(mod);
+        FunctionSummaryMap summaries =
+            computeFunctionSummaries(mod, shouldSummarize, externalMap, calleeSymbolNames,
+                                     fixpointIterationLimit, promotedValues.get);
         return exportSummaryIndexForModule(mod, summaries);
     }
 
@@ -4442,9 +4320,10 @@ namespace ctrace::stack::analysis
         { return summaryScope.find(&F) != summaryScope.end(); };
         const CalleeSymbolNameMap calleeSymbolNames = buildCalleeSymbolNameMap(mod, summaryScope);
         const ExternalSummaryMapByName externalMap = importExternalSummaryMap(externalSummaries);
+        const LazyPromotedValues promotedValues(mod);
         FunctionSummaryMap summaries = computeFunctionSummaries(
             mod, shouldSummarize, externalMap.empty() ? nullptr : &externalMap, &calleeSymbolNames,
-            fixpointIterationLimit);
+            fixpointIterationLimit, promotedValues.get);
 
         for (const llvm::Function& F : mod)
         {
@@ -4455,7 +4334,7 @@ namespace ctrace::stack::analysis
 
             analyzeFunction(F, mod.getDataLayout(), summaries,
                             externalMap.empty() ? nullptr : &externalMap, &calleeSymbolNames,
-                            fixpointIterationLimit, nullptr, &issues);
+                            fixpointIterationLimit, nullptr, &issues, promotedValues.get);
         }
 
         return issues;
