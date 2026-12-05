@@ -47,10 +47,6 @@ int main(void)
 // escape-model: models/stack-escape/generic.txt
 // buffer-model: models/buffer-overflow/generic.txt
 
-// at line 14, column 1
-// [ !!Warn ] local variable 'cmd' is never initialized
-// ↳ declared without initializer and no definite write was found in this function
-
 // at line 16, column 5
 // [ !!Warn ] potential command injection: non-literal command reaches 'system'
 // ↳ the command argument is not a compile-time string literal
