@@ -4,6 +4,20 @@ Notable changes are grouped by release. See [all releases](https://github.com/Co
 
 ## Unreleased
 
+- The uninitialized-variable analysis counts a call to `snprintf` or `vsnprintf` as a write of
+  its destination (#293). A buffer that only such a call filled was reported as "never
+  initialized", in the function that makes the call and in the callers of a function that
+  passes its parameter to it, in the same file or in another one analyzed with it. With a size
+  that is a constant from 1 to `INT_MAX`, the first byte of the destination counts as
+  initialized, and reading it is no longer reported. So do the bytes that every call with a
+  literal format writes: its plain characters, the least that each integer prints, a `%c`, a
+  literal given to a `%s`, and the terminator, within the size. A format with a conversion
+  that may make the call fail counts for its first byte only, as a failed call may write
+  nothing else: a wide character or string, a width or a precision taken from an argument, a
+  string that is not a literal, a floating-point number. The other bytes do not count, as the
+  formatted text decides how many are written: reading the last one, or sending the whole
+  buffer to `write`, is still reported. A call with a size of zero writes nothing, and the
+  report stays.
 - `ConstParameterNotModified` leaves the parameters of a function used as a callback as they
   are (#217). Such a function is called through a pointer to function, whose type sets the types
   of its parameters: the `const` that was suggested for them did not compile. This covers a
