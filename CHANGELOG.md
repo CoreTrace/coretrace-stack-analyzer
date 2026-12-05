@@ -14,10 +14,12 @@ Notable changes are grouped by release. See [all releases](https://github.com/Co
   literal given to a `%s`, and the terminator, within the size. A format with a conversion
   that may make the call fail counts for its first byte only, as a failed call may write
   nothing else: a wide character or string, a width or a precision taken from an argument, a
-  string that is not a literal, a floating-point number. The other bytes do not count, as the
-  formatted text decides how many are written: reading the last one, or sending the whole
-  buffer to `write`, is still reported. A call with a size of zero writes nothing, and the
-  report stays.
+  string that is not a literal, a floating-point number. Where the result of the call was
+  compared and found to be zero or more, the call succeeded: these conversions count too for
+  the least they print, and so do as many characters as the result is known to be. The other
+  bytes do not count, as the formatted text decides how many are written: reading the last
+  one, or sending the whole buffer to `write`, is still reported. A call with a size of zero
+  writes nothing, and the report stays.
 - `ConstParameterNotModified` leaves the parameters of a function used as a callback as they
   are (#217). Such a function is called through a pointer to function, whose type sets the types
   of its parameters: the `const` that was suggested for them did not compile. This covers a
