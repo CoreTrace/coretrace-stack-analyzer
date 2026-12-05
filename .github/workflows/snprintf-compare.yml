@@ -5,8 +5,8 @@
 # that snprintf fills, and of a size that is proven to be zero, run with main's analyzer, where
 # they must fail, and with the fix's, where they must pass; the fixtures of what must stay
 # reported must pass with both. Then each fixture of the fix's tree is analyzed alone by both,
-# so is lost/test/lost-alerts.c, three sizes of zero that the fix does not see, and main's
-# sources as the Self-analysis step of ci.yml does. The diagnostics that only one of the two
+# so is lost/test/lost-alerts.c, three sizes of zero that the fix did not see at ec35559, and
+# main's sources as the Self-analysis step of ci.yml does. The diagnostics that only one of the two
 # reports are listed and kept.
 name: Compare snprintf reports
 
@@ -23,7 +23,7 @@ concurrency:
 
 env:
   MAIN_SHA: 6ae059ba258382c4573c809603cdbb6023958a48
-  FIX_SHA: ec35559b1a68d9b9565b904a3730b1555ec4b6e5
+  FIX_SHA: f9cef216e5deecc64b07de78afd53e2746bbf42a
   M: /work/scripts/scripts/bench/snprintf-compare
 
 defaults:
@@ -102,7 +102,7 @@ jobs:
           --b fix=/work/fix/build/stack_usage_analyzer \
           fixtures /work/fix | tee /work/out/fixtures.log
 
-    - name: Compare on the three sizes of zero that the fix does not see
+    - name: Compare on the three sizes of zero that the fix did not see at ec35559
       if: ${{ !cancelled() }}
       timeout-minutes: 5
       run: |
@@ -132,7 +132,7 @@ jobs:
           for mode in fixtures project; do
             sed -n "/^${mode}: /,\$p" "/work/out/${mode}.log" 2>/dev/null || true
           done
-          echo '== the three sizes of zero that the fix does not see'
+          echo '== the three sizes of zero that the fix did not see at ec35559'
           cat /work/out/lost/fixtures.log 2>/dev/null || true
           echo '```'
         } >> "$GITHUB_STEP_SUMMARY"

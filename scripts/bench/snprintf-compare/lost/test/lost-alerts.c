@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <stddef.h>
 #include <stdio.h>
-/* Three sizes of zero that the proof does not see: main reports the buffer as never
-   initialized, the branch does not. */
+/* Three sizes of zero that the proof did not see at ec35559: main reports the buffer as never
+   initialized, and so must the branch. */
 static int format_user(char* out, size_t size, const char* user)
 {
     return snprintf(out, size, "user: %s", user);
