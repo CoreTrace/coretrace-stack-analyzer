@@ -1,14 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
-# Experimental, for the experiment/snprintf-compare branch only, not for main: what the
-# uninitialized-variable analysis may count as written by snprintf.
-#   - libc: which bytes of its destination a failing snprintf writes, with glibc and with musl.
-#   - compare: the reports of main's analyzer and of the analyzer of
-#     fix/uninitialized-snprintf-destination (#293), on one runner and on the same inputs. Both
-#     are built as the CI builds them. The checks of a buffer that snprintf fills run with main's
-#     analyzer, where they must fail, and with the fix's, where they must pass; the fixtures of
-#     what must stay reported must pass with both. Then each fixture of the fix's tree is
-#     analyzed alone by both, and main's sources as the Self-analysis step of ci.yml does. The
-#     diagnostics that only one of the two reports are listed and kept.
+# Experimental, for the experiment/snprintf-compare branch only, not for main: the reports of
+# three analyzers on one runner and on the same inputs, each built as the CI builds it.
+#   - main: the main that the two branches started from;
+#   - base: fix/uninitialized-snprintf-destination (#294), which counts the first byte that
+#     snprintf writes;
+#   - fix: fix/uninitialized-snprintf-format-bytes (#295), which counts the bytes that a literal
+#     format always writes.
+# The check of the bytes that a format always writes runs with the base's analyzer, where it
+# must fail, and with the fix's, where it must pass; the fixtures of what must stay reported
+# must pass with both. Then each fixture of the fix's tree is analyzed alone by the base and by
+# the fix, and by main and by the fix, and main's sources as the Self-analysis step of ci.yml
+# does. The diagnostics that only one of the two reports are listed and kept.
 name: Compare snprintf reports
 
 on:
@@ -24,7 +26,8 @@ concurrency:
 
 env:
   MAIN_SHA: 6ae059ba258382c4573c809603cdbb6023958a48
-  FIX_SHA: 6d3261163f35187db0adc5ec824e6012623c33b6
+  BASE_SHA: 6d3261163f35187db0adc5ec824e6012623c33b6
+  FIX_SHA: 3ed8230ecb7bb3b79105a5a01f3c605aebfa43b6
   M: /work/scripts/scripts/bench/snprintf-compare
 
 defaults:
@@ -32,53 +35,8 @@ defaults:
     shell: bash
 
 jobs:
-  libc:
-    name: What a failing snprintf writes
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-    - uses: actions/checkout@v4
-
-    - name: glibc
-      run: |
-        mkdir -p out
-        {
-          ldd --version | head -1
-          cc -O0 -U_FORTIFY_SOURCE -w -o /tmp/failing scripts/bench/snprintf-compare/failing_snprintf.c
-          /tmp/failing
-        } 2>&1 | tee out/glibc.txt
-
-    - name: musl
-      if: ${{ !cancelled() }}
-      run: |
-        for image in alpine:3.21 alpine:3.16; do
-          echo "== $image"
-          docker run --rm -v "$PWD/scripts/bench/snprintf-compare:/src:ro" "$image" sh -c '
-            apk add --no-cache gcc musl-dev >/dev/null 2>&1
-            /lib/ld-musl-x86_64.so.1 2>&1 | sed -n 2p
-            gcc -O0 -w -o /tmp/failing /src/failing_snprintf.c && /tmp/failing'
-        done 2>&1 | tee out/musl.txt
-
-    - name: Summary
-      if: always()
-      run: |
-        {
-          echo '### What a failing snprintf writes'
-          echo '```'
-          cat out/glibc.txt out/musl.txt 2>/dev/null || true
-          echo '```'
-        } >> "$GITHUB_STEP_SUMMARY"
-
-    - name: Keep the results
-      if: always()
-      uses: actions/upload-artifact@v4
-      with:
-        name: snprintf-libc
-        path: out
-        retention-days: 90
-
   compare:
-    name: main and the fix on the same inputs
+    name: main, the base and the fix on the same inputs
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -99,7 +57,7 @@ jobs:
         sudo apt-get update
         sudo apt-get install -y llvm-20 llvm-20-dev clang-20 libclang-20-dev
 
-    - name: Lay out the two source trees
+    - name: Lay out the three source trees
       run: |
         sudo mkdir -p /work
         sudo chown "$(id -u):$(id -g)" /work
@@ -107,13 +65,16 @@ jobs:
         git fetch --no-tags origin "$FIX_SHA"
         git worktree add --detach /work/scripts HEAD
         git worktree add --detach /work/main "$MAIN_SHA"
+        git worktree add --detach /work/base "$BASE_SHA"
         git worktree add --detach /work/fix "$FIX_SHA"
-        # The fix is main and its own commits, nothing else.
-        test "$(git merge-base "$MAIN_SHA" "$FIX_SHA")" = "$MAIN_SHA"
+        # The base is main and its own commits, the fix is the base and its own, nothing else.
+        test "$(git merge-base "$MAIN_SHA" "$BASE_SHA")" = "$MAIN_SHA"
+        test "$(git merge-base "$BASE_SHA" "$FIX_SHA")" = "$BASE_SHA"
         {
           echo "main  $MAIN_SHA"
+          echo "base  $BASE_SHA"
           echo "fix   $FIX_SHA"
-          git diff --stat "$MAIN_SHA" "$FIX_SHA"
+          git diff --stat "$BASE_SHA" "$FIX_SHA"
           echo "scripts $(git rev-parse HEAD)"
           lscpu | grep -E '^ *(Model name|CPU\(s\)):'
           uname -r
@@ -123,14 +84,17 @@ jobs:
     - name: Build main
       run: bash "$M/build.sh" main
 
+    - name: Build the base
+      run: bash "$M/build.sh" base
+
     - name: Build the fix
       run: bash "$M/build.sh" fix
 
-    - name: The checks with main's analyzer (those of a filled buffer must fail)
+    - name: The checks with the base's analyzer (that of the bytes a format writes must fail)
       timeout-minutes: 10
       run: |
-        python3 -u "$M/red_green.py" /work/main/build/stack_usage_analyzer fail \
-          2>&1 | tee /work/out/checks-main.log
+        python3 -u "$M/red_green.py" /work/base/build/stack_usage_analyzer fail \
+          2>&1 | tee /work/out/checks-base.log
 
     - name: The checks with the fix's analyzer (must pass)
       if: ${{ !cancelled() }}
@@ -139,34 +103,46 @@ jobs:
         python3 -u "$M/red_green.py" /work/fix/build/stack_usage_analyzer pass \
           2>&1 | tee /work/out/checks-fix.log
 
-    - name: Compare on every fixture
+    - name: Compare the base and the fix on every fixture
       if: ${{ !cancelled() }}
       timeout-minutes: 30
       run: |
-        python3 -u "$M/compare.py" --out /work/out \
+        mkdir -p /work/out/base-fix
+        python3 -u "$M/compare.py" --out /work/out/base-fix \
+          --a base=/work/base/build/stack_usage_analyzer \
+          --b fix=/work/fix/build/stack_usage_analyzer \
+          fixtures /work/fix | tee /work/out/base-fix/fixtures.log
+
+    - name: Compare main and the fix on every fixture
+      if: ${{ !cancelled() }}
+      timeout-minutes: 30
+      run: |
+        mkdir -p /work/out/main-fix
+        python3 -u "$M/compare.py" --out /work/out/main-fix \
           --a main=/work/main/build/stack_usage_analyzer \
           --b fix=/work/fix/build/stack_usage_analyzer \
-          fixtures /work/fix | tee /work/out/fixtures.log
+          fixtures /work/fix | tee /work/out/main-fix/fixtures.log
 
-    - name: Compare on main's sources
+    - name: Compare main and the fix on main's sources
       if: ${{ !cancelled() }}
       timeout-minutes: 15
       run: |
-        python3 -u "$M/compare.py" --out /work/out \
+        python3 -u "$M/compare.py" --out /work/out/main-fix \
           --a main=/work/main/build/stack_usage_analyzer \
           --b fix=/work/fix/build/stack_usage_analyzer \
-          project /work/main | tee /work/out/project.log
+          project /work/main | tee /work/out/main-fix/project.log
 
     - name: Summary
       if: always()
       run: |
         {
-          echo '### main and the fix on the same inputs'
+          echo '### main, the base and the fix on the same inputs'
           echo '```'
           cat /work/out/machine.txt 2>/dev/null || true
-          grep -hE '^with |passes$|FAILS$|^as expected' /work/out/checks-main.log /work/out/checks-fix.log 2>/dev/null || true
-          for mode in fixtures project; do
-            sed -n "/^${mode}: /,\$p" "/work/out/${mode}.log" 2>/dev/null || true
+          grep -hE '^with |passes$|FAILS$|^as expected' /work/out/checks-base.log /work/out/checks-fix.log 2>/dev/null || true
+          for log in base-fix/fixtures main-fix/fixtures main-fix/project; do
+            echo "== ${log}"
+            sed -n "/^${log##*/}: /,\$p" "/work/out/${log}.log" 2>/dev/null || true
           done
           echo '```'
         } >> "$GITHUB_STEP_SUMMARY"
