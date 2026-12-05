@@ -23,7 +23,7 @@ concurrency:
 
 env:
   MAIN_SHA: 6ae059ba258382c4573c809603cdbb6023958a48
-  FIX_SHA: f9cef216e5deecc64b07de78afd53e2746bbf42a
+  FIX_SHA: a5bf0f27a1f9e675c12eaff3c20f46ac6c86b307
   M: /work/scripts/scripts/bench/snprintf-compare
 
 defaults:
