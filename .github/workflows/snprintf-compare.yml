@@ -2,12 +2,12 @@
 # Experimental, for the experiment/snprintf-compare branch only, not for main: the reports of
 # three analyzers on one runner and on the same inputs, each built as the CI builds it.
 #   - main: the main that the two branches started from;
-#   - base: fix/uninitialized-snprintf-destination (#294), which counts the first byte that
-#     snprintf writes;
-#   - fix: fix/uninitialized-snprintf-format-bytes (#295), which counts the bytes that a literal
-#     format always writes.
-# The check of the bytes that a format always writes runs with the base's analyzer, where it
-# must fail, and with the fix's, where it must pass; the fixtures of what must stay reported
+#   - base: fix/uninitialized-snprintf-format-bytes (#295), which counts the bytes that a
+#     literal format always writes;
+#   - fix: fix/uninitialized-snprintf-checked-result (#296), which counts what a call wrote
+#     where its result was checked.
+# The check of the reads after a checked result runs with the base's analyzer, where it must
+# fail, and with the fix's, where it must pass; the fixtures of what must stay reported
 # must pass with both. Then each fixture of the fix's tree is analyzed alone by the base and by
 # the fix, and by main and by the fix, and main's sources as the Self-analysis step of ci.yml
 # does. The diagnostics that only one of the two reports are listed and kept.
@@ -26,8 +26,8 @@ concurrency:
 
 env:
   MAIN_SHA: 6ae059ba258382c4573c809603cdbb6023958a48
-  BASE_SHA: 6d3261163f35187db0adc5ec824e6012623c33b6
-  FIX_SHA: 3ed8230ecb7bb3b79105a5a01f3c605aebfa43b6
+  BASE_SHA: 3ed8230ecb7bb3b79105a5a01f3c605aebfa43b6
+  FIX_SHA: 002a5e64678f33502b0b0ec9068e1a9fd77f30d0
   M: /work/scripts/scripts/bench/snprintf-compare
 
 defaults:
@@ -90,7 +90,7 @@ jobs:
     - name: Build the fix
       run: bash "$M/build.sh" fix
 
-    - name: The checks with the base's analyzer (that of the bytes a format writes must fail)
+    - name: The checks with the base's analyzer (that of a checked result must fail)
       timeout-minutes: 10
       run: |
         python3 -u "$M/red_green.py" /work/base/build/stack_usage_analyzer fail \

@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""The checks around the bytes that a snprintf format always writes, run with one analyzer.
+"""The checks around a checked result of snprintf, run with one analyzer.
 
 Usage: red_green.py ANALYZER fail|pass
 
 The fixtures and run_test.py are those of /work/fix. With the base's analyzer the check of the
-bytes that a format always writes must fail, with the fix's it must pass. The fixtures of what
-must stay reported must pass with both. Exits 0 when that holds.
+reads after a checked result must fail, with the fix's it must pass. The fixtures of what must
+stay reported, and those that the base already passes, must pass with both. Exits 0 when that
+holds.
 """
 import importlib.util
 import os
@@ -18,9 +19,11 @@ UNINITIALIZED = FIX / "test" / "uninitialized-variable"
 SECURITY = FIX / "test" / "security"
 
 FILLED = [
-    UNINITIALIZED / "uninitialized-local-snprintf-format-bytes.c",
+    UNINITIALIZED / "uninitialized-local-snprintf-checked-result.c",
 ]
 STILL_REPORTED = [
+    UNINITIALIZED / "uninitialized-local-snprintf-unchecked-result.c",
+    UNINITIALIZED / "uninitialized-local-snprintf-format-bytes.c",
     UNINITIALIZED / "uninitialized-local-snprintf-failing-format.c",
     UNINITIALIZED / "uninitialized-local-snprintf-beyond-format.c",
     UNINITIALIZED / "uninitialized-local-snprintf-zero-size.c",
@@ -54,7 +57,7 @@ def main():
         print("  %-52s %s" % (name, "passes" if ok else "FAILS"))
     wanted = expected == "pass"
     as_expected = all(ok == wanted for ok in new.values()) and all(kept.values())
-    print("as expected (the check of the bytes a format writes %s, what stays reported passes): %s" % (
+    print("as expected (the check of a checked result %s, what stays reported passes): %s" % (
         expected, as_expected), flush=True)
     sys.exit(0 if as_expected else 1)
 
