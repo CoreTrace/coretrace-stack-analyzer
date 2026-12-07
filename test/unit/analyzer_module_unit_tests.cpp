@@ -1992,6 +1992,74 @@ call:
         return report.failures == 0;
     }
 
+    /// PromotedValues::SameReads::Merged: two reads that no write separates are one value.
+    bool testPromotedValuesMergedReads(TestReport& report)
+    {
+        using ctrace::stack::analysis::PromotedValues;
+        llvm::LLVMContext context;
+        llvm::SMDiagnostic error;
+        // `if (request->size != 0) return; sink(request->size);`, without and with a call
+        // that may write the field between the two reads.
+        const std::unique_ptr<llvm::Module> module = llvm::parseAssemblyString(R"(
+declare void @sink(i64)
+declare void @refills(ptr)
+define void @twice(ptr %request) {
+entry:
+  %first = load i64, ptr %request
+  %some = icmp ne i64 %first, 0
+  br i1 %some, label %out, label %call
+call:
+  %second = load i64, ptr %request
+  call void @sink(i64 %second)
+  br label %out
+out:
+  ret void
+}
+define void @written_between(ptr %request) {
+entry:
+  %first = load i64, ptr %request
+  %some = icmp ne i64 %first, 0
+  br i1 %some, label %out, label %call
+call:
+  call void @refills(ptr %request)
+  %second = load i64, ptr %request
+  call void @sink(i64 %second)
+  br label %out
+out:
+  ret void
+}
+)",
+                                                                               error, context);
+        report.expect(module != nullptr, "merged reads setup: the IR parses");
+        if (!module)
+            return false;
+
+        // Whether @p values proves that what @p name gives to sink is zero.
+        const auto givesZero = [&](PromotedValues& values, const char* name)
+        {
+            for (const llvm::Instruction& inst : llvm::instructions(*module->getFunction(name)))
+            {
+                const auto* call = llvm::dyn_cast<llvm::CallBase>(&inst);
+                if (call && call->getCalledFunction() &&
+                    call->getCalledFunction()->getName() == "sink")
+                {
+                    return values.provesWithin(*call, *call->getArgOperand(0), 0, 1);
+                }
+            }
+            return false;
+        };
+        const auto all = [](const llvm::Function&) { return true; };
+        PromotedValues merged(*module, all, PromotedValues::SameReads::Merged);
+        PromotedValues separate(*module, all);
+        report.expect(givesZero(merged, "twice"),
+                      "merged reads: a comparison of the first read bounds the second");
+        report.expect(!givesZero(separate, "twice"),
+                      "merged reads: without merging, the second read is a value of its own");
+        report.expect(!givesZero(merged, "written_between"),
+                      "merged reads: a call that may write the memory separates the reads");
+        return report.failures == 0;
+    }
+
     /// FunctionFacts::constantReadBy: the constant that the last write gives a load.
     bool testFunctionFactsConstantReadBy(TestReport& report)
     {
@@ -2000,7 +2068,30 @@ call:
         llvm::SMDiagnostic error;
         const std::unique_ptr<llvm::Module> module = llvm::parseAssemblyString(R"(
 %struct.request = type { i64, ptr }
+@never_set = internal global i64 0
+@set_elsewhere = internal global i64 0
+@shared = global i64 0
 declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
+define void @sets(i64 %given) {
+entry:
+  store i64 %given, ptr @set_elsewhere
+  ret void
+}
+define i64 @reads_never_set() {
+entry:
+  %v = load i64, ptr @never_set
+  ret i64 %v
+}
+define i64 @reads_set_elsewhere() {
+entry:
+  %v = load i64, ptr @set_elsewhere
+  ret i64 %v
+}
+define i64 @reads_shared() {
+entry:
+  %v = load i64, ptr @shared
+  ret i64 %v
+}
 define i64 @zeroed_field() {
 entry:
   %request = alloca %struct.request
@@ -2070,6 +2161,13 @@ read:
         report.expect(!read("stored_in_part"),
                       "constantReadBy: a store that covers a part of the value gives nothing");
         report.expect(!read("merged"), "constantReadBy: a merge of two writes gives nothing");
+        report.expect(read("reads_never_set") == std::optional<std::uint64_t>(0),
+                      "constantReadBy: a global of the module that nothing stores to reads "
+                      "the value it starts with");
+        report.expect(!read("reads_set_elsewhere"),
+                      "constantReadBy: a global that a function stores to gives nothing");
+        report.expect(!read("reads_shared"),
+                      "constantReadBy: a global that other modules may store to gives nothing");
         return report.failures == 0;
     }
 
@@ -3887,6 +3985,7 @@ int main(int argc, char** argv)
     (void)testTryGetConstFromValue(report);
     (void)testPromotedValues(report);
     (void)testPromotedValuesParameterThatZeroes(report);
+    (void)testPromotedValuesMergedReads(report);
     (void)testFunctionFactsConstantReadBy(report);
     (void)testIndexBoundsPerAccess(report);
     (void)testParamAccessSummary(report);
