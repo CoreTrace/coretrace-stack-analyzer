@@ -3156,6 +3156,62 @@ def _check_cross_tu_rule(
     return ok
 
 
+def check_uninitialized_snprintf_cross_tu() -> bool:
+    """
+    A function that passes its parameter to snprintf writes through it, for its callers in another
+    file too, whatever the sort order: their buffer is not reported as never initialized. One
+    that calls snprintf with a size of zero writes nothing: its caller's buffer is reported. The
+    caller's file alone presumes that both write, and reports nothing.
+    """
+    return _check_cross_tu_rule(
+        "uninitialized summaries of functions that write through snprintf, across files",
+        "uninitialized-variable",
+        "cross-tu-uninitialized-snprintf-",
+        "UninitializedLocalVariable",
+        [
+            ("use alone", ["use.c"], []),
+            ("def and use", ["def.c", "use.c"], ["measures_cross_tu"]),
+        ],
+        [("use sorted first", ["use.c", "def.c"], ["measures_cross_tu"])],
+    )
+
+
+def check_uninitialized_snprintf_sized_cross_tu() -> bool:
+    """
+    A function that gives its size to snprintf writes nothing when it is given zero, for its
+    callers in another file too, whatever the sort order: the buffer of the caller that gives zero
+    is reported as never initialized, and not that of the caller that gives a size. The caller's
+    file alone presumes that the function writes, and reports nothing.
+    """
+    return _check_cross_tu_rule(
+        "uninitialized summaries of functions that give their size to snprintf, across files",
+        "uninitialized-variable",
+        "cross-tu-uninitialized-snprintf-sized-",
+        "UninitializedLocalVariable",
+        [
+            ("use alone", ["use.c"], []),
+            ("def and use", ["def.c", "use.c"], ["measures_given_zero_cross_tu"]),
+        ],
+        [("use sorted first", ["use.c", "def.c"], ["measures_given_zero_cross_tu"])],
+    )
+
+
+def check_uninitialized_snprintf_promoted_size() -> bool:
+    """
+    A size that mem2reg promoted to a register is followed as one that a local holds: the buffer is
+    reported as never initialized where a comparison leaves the size at zero on every path to the
+    call, and not where it leaves it positive.
+    """
+    return _check_cross_tu_rule(
+        "a size of snprintf held in a register, in IR that mem2reg promoted",
+        "uninitialized-variable",
+        "uninitialized-local-snprintf-zero-size-",
+        "UninitializedLocalVariable",
+        [("promoted", ["promoted.ll"], ["measures_where_size_is_zero_promoted"])],
+        [],
+    )
+
+
 def check_const_param_contract_message_across_files() -> bool:
     """
     #167: a pointer passed only to a function defined in another file, whose parameter points to
@@ -6339,6 +6395,9 @@ def main() -> int:
         check_ownership_wrapper_metadata,
         check_uninitialized_cross_tu,
         check_uninitialized_cross_tu_no_effect,
+        check_uninitialized_snprintf_cross_tu,
+        check_uninitialized_snprintf_sized_cross_tu,
+        check_uninitialized_snprintf_promoted_size,
         check_const_param_cross_tu,
         check_const_param_contract_message_across_files,
         check_const_param_callback_cross_tu,

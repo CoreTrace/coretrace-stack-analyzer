@@ -50,7 +50,11 @@ namespace ctrace::stack::analysis
         std::vector<UninitializedSummaryPointerSlotWrite> pointerSlotWrites;
         std::uint64_t hasUnknownReadBeforeWrite : 1 = false;
         std::uint64_t hasUnknownWrite : 1 = false;
-        std::uint64_t reservedFlags : 62 = 0;
+        // A write whose size is the parameter writeSizeParam of the function: nothing is
+        // written when that argument is zero. It counts when hasUnknownWrite is false.
+        std::uint64_t hasWriteSizedByParam : 1 = false;
+        std::uint64_t writeSizeParam : 16 = 0;
+        std::uint64_t reservedFlags : 45 = 0;
     };
 
     struct UninitializedSummaryFunction

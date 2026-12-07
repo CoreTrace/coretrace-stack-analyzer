@@ -40,10 +40,6 @@ int main(void)
 // [ !!Warn ] non-literal format string may allow format injection
 // ↳ clang: format string is not a string literal (potentially insecure)
 
-// at line 18, column 1
-// [ !!Warn ] local variable 'buf' is never initialized
-// ↳ declared without initializer and no definite write was found in this function
-
 // at line 19, column 32
 // [ !!Warn ] non-literal format string may allow format injection
 // ↳ clang: format string is not a string literal (potentially insecure)
