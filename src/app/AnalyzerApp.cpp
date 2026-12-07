@@ -12,8 +12,11 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -34,6 +37,10 @@
 #if defined(__APPLE__) || defined(__unix__)
 #include <pthread.h>
 #define CTRACE_STACK_ANALYZER_HAS_PTHREAD 1
+#endif
+
+#if defined(__GLIBC__)
+#include <malloc.h>
 #endif
 
 #include <llvm/IR/InstrTypes.h>
@@ -105,6 +112,27 @@ static unsigned resolveConfiguredJobs(const AnalysisConfig& cfg)
 
     const unsigned hw = std::thread::hardware_concurrency();
     return hw == 0 ? 1u : hw;
+}
+
+// The inputs of a multi-file run that load at once. Each one compiling holds the memory of a
+// compilation, so fewer load than --jobs allows: two when the count is left to the machine, and
+// at most four when --jobs gives it.
+static constexpr unsigned kAutomaticLoadingJobs = 2;
+static constexpr unsigned kMaxLoadingJobs = 4;
+
+static unsigned resolveLoadingJobs(const AnalysisConfig& cfg)
+{
+    return std::min(resolveConfiguredJobs(cfg),
+                    cfg.jobsAuto ? kAutomaticLoadingJobs : kMaxLoadingJobs);
+}
+
+// Gives back to the system the memory that the allocator keeps free. glibc keeps what the
+// compilations freed, in the arena of the thread that ran them, for the rest of the run (#285).
+static void releaseFreedMemory()
+{
+#if defined(__GLIBC__)
+    malloc_trim(0);
+#endif
 }
 
 #if defined(CTRACE_STACK_ANALYZER_HAS_PTHREAD)
@@ -802,6 +830,141 @@ static void excludeInputFiles(std::vector<std::string>& inputFilenames, const An
     inputFilenames.swap(filteredInputs);
 }
 
+// --dump-ir into a directory writes each input to <its file name>.ll there. Inputs whose names
+// are one file there would share it: the last one loaded would take it, or several would write
+// it at once. Each of those gets <its file name>.<suffix>.ll, the suffix coming from its path,
+// and the other inputs keep the name they always had. What is one file is for the file system
+// of the directory to say, which may ignore the case of a name: every name is first created,
+// alone, in a directory of trials beside the exports. The names depend on the inputs, not on
+// their order. @names gets the inputs that do not keep their name. Arguments that name one file
+// have one name, and one of them writes it: @left gets the others. False, with @error, when
+// the directory cannot be used.
+static bool dumpIRNamesOfInputs(const std::vector<std::string>& inputFilenames,
+                                const std::filesystem::path& directory,
+                                const std::filesystem::path& start,
+                                std::map<std::string, std::string>& names,
+                                std::set<std::string>& left, std::string& error)
+{
+    namespace fs = std::filesystem;
+
+    // The same file given twice is one input, with one name.
+    std::map<std::string, std::vector<std::string>> inputsByPath;
+    for (const std::string& input : inputFilenames)
+    {
+        fs::path path(input);
+        if (path.is_relative())
+            path = start / path;
+        inputsByPath[path.lexically_normal().generic_string()].push_back(input);
+    }
+    // Its IR depends on how the argument spells the path. The inputs load sorted: the last
+    // spelling took the file when they loaded in turn, and writes it now that they load at once.
+    for (const auto& [path, inputs] : inputsByPath)
+    {
+        const std::string& writer = *std::max_element(inputs.begin(), inputs.end());
+        for (const std::string& input : inputs)
+        {
+            if (input != writer)
+                left.insert(input);
+        }
+    }
+
+    std::error_code ec;
+    fs::create_directories(directory, ec);
+    fs::path trials;
+    for (unsigned attempt = 0; !ec && trials.empty() && attempt < 1000; ++attempt)
+    {
+        const fs::path candidate = directory / (".dump-ir-names-" + std::to_string(attempt));
+        if (fs::create_directory(candidate, ec))
+            trials = candidate;
+    }
+    if (trials.empty())
+    {
+        error = "Failed to create IR dump directory: " + directory.string();
+        return false;
+    }
+
+    enum class Taken
+    {
+        Yes,
+        ByAnother,
+        Failed
+    };
+    // Takes @name among the trials for @owner: no other name taken is then that file.
+    const auto take = [&trials](const std::string& name, std::size_t owner)
+    {
+        errno = 0;
+        std::FILE* file = std::fopen((trials / name).string().c_str(), "wx");
+        if (!file)
+            return errno == EEXIST ? Taken::ByAnother : Taken::Failed;
+        std::fprintf(file, "%zu", owner);
+        std::fclose(file);
+        return Taken::Yes;
+    };
+    const auto fail = [&](const std::string& name)
+    {
+        fs::remove_all(trials, ec);
+        error = "Failed to name an IR dump file: " + (directory / name).string();
+        return false;
+    };
+
+    // The name each input always had. One that another input took first is shared by both.
+    std::vector<const std::string*> paths;
+    std::vector<std::string> fileNames;
+    std::vector<char> shared;
+    for (const auto& [path, inputs] : inputsByPath)
+    {
+        const std::string fileName = fs::path(path).filename().string();
+        paths.push_back(&path);
+        fileNames.push_back(fileName.empty() ? "module" : fileName);
+        shared.push_back(0);
+        const std::size_t self = paths.size() - 1;
+        const std::string historical = fileNames[self] + ".ll";
+        const Taken taken = take(historical, self);
+        if (taken == Taken::Failed)
+            return fail(historical);
+        if (taken == Taken::ByAnother)
+        {
+            std::size_t owner = self;
+            std::ifstream(trials / historical) >> owner;
+            if (owner >= self)
+                return fail(historical);
+            shared[owner] = shared[self] = 1;
+        }
+    }
+
+    const std::string startText = start.lexically_normal().generic_string();
+    for (std::size_t self = 0; self < paths.size(); ++self)
+    {
+        if (!shared[self])
+            continue;
+        // From the path as it reads from the start directory, the same on another machine.
+        const std::string relative =
+            fs::path(*paths[self]).lexically_proximate(startText).generic_string();
+        std::string name;
+        for (unsigned attempt = 0; name.empty(); ++attempt)
+        {
+            // FNV-1a, 32 bits: the same suffix on every platform.
+            std::uint32_t hash = 2166136261u;
+            for (const char c : relative + std::string(attempt, '#'))
+                hash = (hash ^ static_cast<unsigned char>(c)) * 16777619u;
+            std::string suffix(8, '0');
+            for (std::size_t digit = suffix.size(); digit > 0; hash >>= 4)
+                suffix[--digit] = "0123456789abcdef"[hash & 0xF];
+            const std::string candidate = fileNames[self] + "." + suffix + ".ll";
+            const Taken taken = take(candidate, self);
+            if (taken == Taken::Yes)
+                name = candidate;
+            else if (taken == Taken::Failed || attempt >= 100)
+                return fail(candidate);
+        }
+        for (const std::string& input : inputsByPath[*paths[self]])
+            names[input] = name;
+    }
+
+    fs::remove_all(trials, ec);
+    return true;
+}
+
 static AppStatus configureDumpIRPath(const std::vector<std::string>& inputFilenames,
                                      AnalysisConfig& cfg)
 {
@@ -833,6 +996,23 @@ static AppStatus configureDumpIRPath(const std::vector<std::string>& inputFilena
             "--dump-ir must point to a directory when analyzing multiple inputs");
     }
     cfg.dumpIRIsDir = isDir || trailingSlash || inputFilenames.size() > 1;
+    if (cfg.dumpIRIsDir && inputFilenames.size() > 1)
+    {
+        // As the loading resolves them: a relative path from the directory the analysis started in.
+        const std::filesystem::path start = cfg.inputBaseDir.empty()
+                                                ? std::filesystem::current_path(fsErr)
+                                                : std::filesystem::path(cfg.inputBaseDir);
+        const std::filesystem::path directory =
+            dumpPath.is_relative() ? start / dumpPath : dumpPath;
+        std::map<std::string, std::string> names;
+        auto writers = std::make_shared<DumpIRWriters>();
+        std::string error;
+        if (!dumpIRNamesOfInputs(inputFilenames, directory, start, names, writers->left, error))
+            return AppStatus::failure(error);
+        cfg.dumpIRNames =
+            std::make_shared<const std::map<std::string, std::string>>(std::move(names));
+        cfg.dumpIRWriters = std::move(writers);
+    }
     return AppStatus::success();
 }
 
@@ -957,12 +1137,13 @@ static AppStatus analyzeWithSharedModuleLoading(const std::vector<std::string>& 
         loadSucceeded[index] = 1;
     };
 
-    // One input after the other, on this thread, whatever --jobs. The compilations are serialized
-    // (InputPipeline.cpp): a loading worker would only parse its bitcode in parallel, while glibc
-    // would give it an arena of its own and keep there the memory its compilation freed, about one
-    // compilation per worker for the rest of the run. The cross-TU summaries below still use --jobs.
-    for (std::size_t index = 0; index < inputFilenames.size(); ++index)
-        loadSingleModule(index);
+    // The inputs compile at once (InputPipeline.cpp), on fewer workers than --jobs allows
+    // (resolveLoadingJobs): each compilation in progress holds its own memory, and glibc gives each
+    // worker an arena of its own, which keeps the memory its compilations freed, about one
+    // compilation per worker, until it is released here. The cross-TU summaries below still use
+    // --jobs.
+    runParallelWork(inputFilenames.size(), resolveLoadingJobs(cfg), loadSingleModule);
+    releaseFreedMemory();
 
     std::vector<LoadedInputModule> orderedLoadedModules;
     orderedLoadedModules.reserve(inputFilenames.size());

@@ -6,18 +6,22 @@ Notable changes are grouped by release. See [all releases](https://github.com/Co
 
 - The uninitialized-variable analysis counts a call to `snprintf` or `vsnprintf` as a write of
   its destination (#293). A buffer that only such a call filled was reported as "never
-  initialized", in the function that makes the call and in the callers of a function that
-  passes its parameter to it, in the same file or in another one analyzed with it. With a size
-  that is a constant from 1 to `INT_MAX`, the first byte of the destination counts as
-  initialized, and reading it is no longer reported. So do the bytes that every call with a
-  literal format writes: its plain characters, the least that each integer prints, a `%c`, a
-  literal given to a `%s`, and the terminator, within the size. A format with a conversion
-  that may make the call fail counts for its first byte only, as a failed call may write
-  nothing else: a wide character or string, a width or a precision taken from an argument, a
-  string that is not a literal, a floating-point number. The other bytes do not count, as the
-  formatted text decides how many are written: reading the last one, or sending the whole
-  buffer to `write`, is still reported. A call with a size of zero writes nothing, and the
-  report stays.
+  initialized", in the function that makes the call and in the callers of a function that passes
+  its parameter to it, in the same file or in another one analyzed with it. With a size that is
+  a constant from 1 to `INT_MAX`, the first byte of the destination counts as initialized, and
+  reading it is no longer reported. So do the bytes that every call with a literal format
+  writes: its plain characters, the least that each integer prints, a `%c`, a literal given to a
+  `%s`, and the terminator, within the size. A format with a conversion that may make the call
+  fail counts for its first byte only, as a failed call may write nothing else: a wide character
+  or string, a width or a precision taken from an argument, a string that is not a literal, a
+  floating-point number. The other bytes do not count, as the formatted text decides how many
+  are written: reading the last one, or sending the whole buffer to `write`, is still reported.
+  A call with a size of zero writes nothing, and the report stays: the size is a constant of
+  zero, or a value that is zero wherever the call runs, whether it is held in a local, in a
+  register, in a field or in a global that nothing sets, read once or twice, or computed. A
+  function that gives such a call its own size, as it is or lowered, keeps that in its summary:
+  the buffer of a caller that gives it zero is reported too, in the same file or in another one
+  analyzed with it.
 - `ConstParameterNotModified` leaves the parameters of a function used as a callback as they
   are (#217). Such a function is called through a pointer to function, whose type sets the types
   of its parameters: the `const` that was suggested for them did not compile. This covers a
@@ -96,6 +100,22 @@ Notable changes are grouped by release. See [all releases](https://github.com/Co
 - Added an authors file and linked the repository documents from the README.
 - SARIF rules carry a title (`shortDescription`) and a description (`fullDescription`) instead
   of their id, and `describeRule` (`RuleCatalog.hpp`) gives them to programs linking the analyzer.
+- In a multi-file run, the inputs load at once and their sources compile in parallel: on at
+  most two workers when `--jobs` is left to the machine (the default, or `--jobs=auto`), and on
+  `min(N, 4)` with `--jobs=N`, as each compilation in progress holds its own memory. The other
+  phases use `--jobs` as before. Each compilation runs in its compile command's directory through
+  coretrace-compiler's `-working-directory`, instead of moving the whole process there under a
+  lock that let one source compile at a time. Compilations that pass `-mllvm`, `-mdebug-pass`,
+  `-mlimit-float-precision`, `-ftime-report` or `-fno-integrated-cc1` still run one at a time.
+  Under glibc, the memory the compilations freed is given back to the system once the inputs are
+  loaded. coretrace-compiler is updated to v0.13.0, which gives each compilation a working
+  directory of its own.
+- `--dump-ir` into a directory gives a file of its own to each of the inputs whose names are
+  one file there: `a/unit.c` and `b/unit.c` are each written to `unit.c.<suffix>.ll`, the
+  suffix coming from their path, whatever their order. They shared `unit.c.ll`, which the last
+  one loaded took. The other inputs keep `<file name>.ll`. Arguments that name one file, such
+  as `a/unit.c` and `./a/unit.c`, have one file, which the last of them, sorted, writes, once.
+  `--timing` logs each file written.
 
 ## v0.22.0
 

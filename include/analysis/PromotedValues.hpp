@@ -7,6 +7,7 @@
 
 namespace llvm
 {
+    class Argument;
     class Function;
     class Instruction;
     class Module;
@@ -54,10 +55,20 @@ namespace ctrace::stack::analysis
     class PromotedValues final
     {
       public:
+        /// How the copy takes two reads of one address that no write separates.
+        enum class SameReads : std::uint32_t
+        {
+            Separate, ///< Each read is a value of its own, as in the original IR.
+            Merged,   ///< The later read is the earlier one: a bound on one holds for the other.
+        };
+
         /// Copies the declarations of @p module. A function @p shouldCopy accepts is copied and
         /// promoted on its first query; only the last function queried is kept.
+        // ponytail: merging is opt-in so that the ranges other rules ask for stay as they
+        // are; make it the rule once its effect on their reports has been compared.
         PromotedValues(const llvm::Module& module,
-                       const std::function<bool(const llvm::Function&)>& shouldCopy);
+                       const std::function<bool(const llvm::Function&)>& shouldCopy,
+                       SameReads sameReads = SameReads::Separate);
         ~PromotedValues();
 
         PromotedValues(const PromotedValues&) = delete;
@@ -72,6 +83,13 @@ namespace ctrace::stack::analysis
         /// runs, reading the index as signed.
         [[nodiscard]] bool provesWithin(const llvm::Instruction& access, const llvm::Value& index,
                                         std::int64_t lower, std::int64_t upper);
+
+        /// The parameter of the function of @p access that leaves @p value at zero whenever it
+        /// is zero itself: ScalarEvolution folds the value that reaches @p access to zero once
+        /// that parameter is taken as zero. Null when it finds none. All three belong to the
+        /// original IR.
+        [[nodiscard]] const llvm::Argument* parameterThatZeroes(const llvm::Instruction& access,
+                                                                const llvm::Value& value);
 
       private:
         struct Impl;
