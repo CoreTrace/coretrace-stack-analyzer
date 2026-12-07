@@ -83,11 +83,13 @@ namespace ctrace::stack::analysis
 
         /// @brief Constant that @p load reads, when the write that last reaches its memory is
         /// a store of a constant, or a memory intrinsic with a constant content, that covers
-        /// the whole value read.
+        /// the whole value read, or when it reads a global that nothing ever stores to.
         ///
         /// The write is the MemorySSA clobber of @p load, and what it gives the load is worked
         /// out as GVN does (VNCoercion). Null when the clobber is anything else, a merge of
-        /// several writes included, or when it covers a part of the value only.
+        /// several writes included, or when it covers a part of the value only. The global is
+        /// one of the module alone, whose every use LLVM follows (GlobalStatus): it still
+        /// holds the value it starts with.
         [[nodiscard]] const llvm::Constant* constantReadBy(const llvm::LoadInst& load) const;
 
         /// @brief Appends to @p loads the simple loads, of the stored type and from the stored
