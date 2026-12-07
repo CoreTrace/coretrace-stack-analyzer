@@ -155,7 +155,8 @@ namespace ctrace::stack::analysis
                           if (!promoted)
                           {
                               promoted = std::make_unique<PromotedValues>(
-                                  module, [](const llvm::Function&) { return true; });
+                                  module, [](const llvm::Function&) { return true; },
+                                  PromotedValues::SameReads::Merged);
                           }
                           return *promoted;
                       })
