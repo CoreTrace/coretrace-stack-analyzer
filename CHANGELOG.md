@@ -24,6 +24,26 @@ Notable changes are grouped by release. See [all releases](https://github.com/Co
   lambda converted to a pointer to function, and, in a multi-file run, a function that another
   file uses as a callback. A file analyzed alone still gets the suggestion for a function that
   only another file uses as a callback.
+- The uninitialized-variable analysis counts `va_start` and `va_copy` as a write of the `va_list`
+  they are given (#298). A `va_list` that `va_arg`, `vsnprintf` or `va_end` read after its
+  `va_start` was reported as "never initialized" or as read before its initialization, on arm64
+  macOS, on x86_64 Linux, on aarch64 Linux and on 32-bit PowerPC Linux. The write covers the
+  `va_list` alone, as clang declares it and LLVM lowers these intrinsics for the target and for the
+  calling convention of the function: one pointer on Darwin, on Windows and UEFI and for a function
+  of the Win64 convention (`ms_abi`), 24 bytes for System V on x86_64 (16 on x32), 32 bytes for
+  AAPCS on AArch64 and on SystemZ outside z/OS, 12 bytes on Hexagon with musl and on Xtensa, and
+  one pointer on every other target. On z/OS, clang 20 declares the 32 bytes of SystemZ, but LLVM's
+  `va_start` and `va_copy` write one pointer at their start: reading the other fields after them is
+  still reported, also where clang 20's `va_arg` reads them. On 32-bit PowerPC outside AIX, the
+  write covers the two counts and the two pointers of the 12 bytes, but not the two reserved bytes
+  between them, which `va_start` leaves as they are and `va_copy` copies as they are: reading them
+  is still reported after `va_start`, and after a `va_copy` from a `va_list` where they hold
+  nothing. A field that follows a `va_list` in a structure stays uninitialized, and reading it is
+  still reported, in optimized IR without debug information too: every `va_list` holds a pointer at
+  least, so the write never reaches the fields around it. `va_arg` and the source of `va_copy`
+  count as reads of their `va_list`: one that runs before `va_start` is reported. A function that
+  copies a `va_list` into the one of its caller keeps that in its summary, in the same file or in
+  another one analyzed with it, also through a pointer that the caller gives inside a structure.
 - `scripts/ci/run_code_analysis.py` gives `--jobs=1` to each analyzer when it runs one on every
   processor. Each of them used to choose its own number of threads, as if it had every processor
   to itself. A `--jobs` or a `--config` passed through `--analyzer-arg` keeps the caller's
