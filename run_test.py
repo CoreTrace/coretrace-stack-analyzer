@@ -3017,9 +3017,13 @@ def check_uninitialized_va_list_on_targets() -> bool:
     and a variable never initialized where the call is given its address. The same holds in IR
     optimized without debug information, where the address of a va_list inside a structure, or
     inside an element of an array of them, is an offset in bytes, and for the functions of the
-    Win64 convention on x86_64 Linux, whose va_list is one pointer.
+    Win64 convention on x86_64 Linux, whose va_list is one pointer. On 32-bit PowerPC Linux, the
+    va_list is an array of one structure of 12 bytes whose two reserved bytes va_start leaves as
+    they are: a read of them stays reported, after va_start and after a va_copy from a va_list
+    where they hold nothing, also one that another function makes through a pointer that a
+    structure holds, and va_copy copies them where they hold a value.
     """
-    title = "va_start and va_copy on the va_list of three targets"
+    title = "va_start and va_copy on the va_list of four targets"
     kept = [
         "copies_before_start",
         "reads_before_start",
@@ -3044,6 +3048,16 @@ def check_uninitialized_va_list_on_targets() -> bool:
             ),
             ("x86_64 Linux, optimized", ["on-x86_64-linux-optimized.ll"], past_fields),
             ("x86_64 Linux, ms_abi", ["ms-abi-on-x86_64-linux.ll"], ["reads_past_inner_list"]),
+            (
+                "32-bit PowerPC Linux, optimized",
+                ["on-powerpc-linux-optimized.ll"],
+                [
+                    "reads_copied_reserved",
+                    "reads_past_inner_list",
+                    "reads_reserved",
+                    "reads_reserved_through_holder",
+                ],
+            ),
         ],
         [],
     )
@@ -3059,6 +3073,7 @@ def check_uninitialized_va_list_on_targets() -> bool:
             ("arm64 macOS, optimized", ["on-arm64-darwin-optimized.ll"], []),
             ("x86_64 Linux, optimized", ["on-x86_64-linux-optimized.ll"], []),
             ("x86_64 Linux, ms_abi", ["ms-abi-on-x86_64-linux.ll"], []),
+            ("32-bit PowerPC Linux, optimized", ["on-powerpc-linux-optimized.ll"], []),
         ],
         [],
     )
