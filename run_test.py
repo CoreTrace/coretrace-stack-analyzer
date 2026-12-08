@@ -3278,6 +3278,24 @@ def check_uninitialized_lifetime_markers() -> bool:
     )
 
 
+def check_uninitialized_snprintf_checked_lifetime() -> bool:
+    """
+    A check of the result of snprintf says nothing of a buffer whose lifetime starts again after
+    the call, before the check or after it: its read stays reported. Where the buffer keeps one
+    lifetime from the call to the read, in a function or in each round of a loop, the read is not
+    reported.
+    """
+    return _check_uninitialized_rules_exactly(
+        "reads after a check of snprintf's result, across lifetimes of a buffer",
+        "uninitialized-local-snprintf-checked-lifetime.ll",
+        [
+            ("UninitializedLocalRead", "reads_after_check_in_next_round", 13),
+            ("UninitializedLocalRead", "reads_after_check_of_previous_round", 30),
+            ("UninitializedLocalRead", "reads_new_buffer_after_success", 44),
+        ],
+    )
+
+
 def check_uninitialized_snprintf_promoted_size() -> bool:
     """
     A size that mem2reg promoted to a register is followed as one that a local holds: the buffer is
@@ -6482,6 +6500,7 @@ def main() -> int:
         check_uninitialized_snprintf_promoted_size,
         check_uninitialized_snprintf_octal_cross_tu,
         check_uninitialized_lifetime_markers,
+        check_uninitialized_snprintf_checked_lifetime,
         check_const_param_cross_tu,
         check_const_param_contract_message_across_files,
         check_const_param_callback_cross_tu,
