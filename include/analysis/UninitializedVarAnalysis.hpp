@@ -41,6 +41,7 @@ namespace ctrace::stack::analysis
     {
         std::uint64_t slotOffset = 0;
         std::uint64_t writeSizeBytes = 0; // 0 => unknown/full pointee write.
+        std::uint64_t pointeeOffset = 0;  // Where the write starts in the pointee.
     };
 
     struct UninitializedSummaryParamEffect

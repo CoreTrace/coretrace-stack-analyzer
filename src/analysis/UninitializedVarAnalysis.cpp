@@ -193,10 +193,12 @@ namespace ctrace::stack::analysis
         {
             std::uint64_t slotOffset = 0;
             std::uint64_t writeSizeBytes = 0; // 0 => unknown/full pointee write.
+            std::uint64_t pointeeOffset = 0;  // Where the write starts in the pointee.
 
             bool operator==(const PointerSlotWriteEffect& other) const
             {
-                return slotOffset == other.slotOffset && writeSizeBytes == other.writeSizeBytes;
+                return slotOffset == other.slotOffset && writeSizeBytes == other.writeSizeBytes &&
+                       pointeeOffset == other.pointeeOffset;
             }
         };
 
@@ -1427,9 +1429,10 @@ namespace ctrace::stack::analysis
 
         static void addPointerSlotWriteEffect(PointerParamEffectSummary& effect,
                                               std::uint64_t slotOffset,
-                                              std::uint64_t writeSizeBytes)
+                                              std::uint64_t writeSizeBytes,
+                                              std::uint64_t pointeeOffset)
         {
-            const PointerSlotWriteEffect candidate{slotOffset, writeSizeBytes};
+            const PointerSlotWriteEffect candidate{slotOffset, writeSizeBytes, pointeeOffset};
             auto it = std::find(effect.pointerSlotWrites.begin(), effect.pointerSlotWrites.end(),
                                 candidate);
             if (it == effect.pointerSlotWrites.end())
@@ -1476,7 +1479,8 @@ namespace ctrace::stack::analysis
                 addRange(dst.writeRanges, wr.begin, wr.end);
             for (const PointerSlotWriteEffect& slotWrite : src.pointerSlotWrites)
             {
-                addPointerSlotWriteEffect(dst, slotWrite.slotOffset, slotWrite.writeSizeBytes);
+                addPointerSlotWriteEffect(dst, slotWrite.slotOffset, slotWrite.writeSizeBytes,
+                                          slotWrite.pointeeOffset);
             }
             dst.hasUnknownReadBeforeWrite |= src.hasUnknownReadBeforeWrite;
             if (src.hasWriteSizedByParam)
@@ -1555,7 +1559,8 @@ namespace ctrace::stack::analysis
                          srcEffect.pointerSlotWrites)
                     {
                         addPointerSlotWriteEffect(dstEffect, slotWrite.slotOffset,
-                                                  slotWrite.writeSizeBytes);
+                                                  slotWrite.writeSizeBytes,
+                                                  slotWrite.pointeeOffset);
                     }
                     dstEffect.hasUnknownReadBeforeWrite = srcEffect.hasUnknownReadBeforeWrite;
                     dstEffect.hasUnknownWrite = srcEffect.hasUnknownWrite;
@@ -1796,10 +1801,13 @@ namespace ctrace::stack::analysis
             defaultCtorSeen->set(objectIdx);
         }
 
+        // A write of @writeSizeBytes from @writeOffsetBytes past @ptrOperand; a size of zero
+        // writes to the end of the object.
         static void markKnownWriteOnPointerOperand(
             const llvm::Value* ptrOperand, const TrackedObjectContext& tracked,
             const llvm::DataLayout& DL, InitRangeState& initialized, llvm::BitVector* writeSeen,
-            FunctionSummary* currentSummary, std::uint64_t writeSizeBytes = 0)
+            FunctionSummary* currentSummary, std::uint64_t writeSizeBytes = 0,
+            std::uint64_t writeOffsetBytes = 0)
         {
             if (!ptrOperand || !ptrOperand->getType()->isPointerTy())
                 return;
@@ -1822,7 +1830,8 @@ namespace ctrace::stack::analysis
                         return;
                     }
 
-                    addPointerSlotWriteEffect(paramEffect, slotOffset, writeSizeBytes);
+                    addPointerSlotWriteEffect(paramEffect, slotOffset, writeSizeBytes,
+                                              writeOffsetBytes);
                     return;
                 }
             }
@@ -1837,12 +1846,12 @@ namespace ctrace::stack::analysis
             }
 
             const TrackedMemoryObject& obj = tracked.objects[objectIdx];
+            const std::uint64_t mappedBegin = saturatingAdd(baseOffset, writeOffsetBytes);
+            const std::uint64_t mappedEnd =
+                writeSizeBytes > 0 ? saturatingAdd(mappedBegin, writeSizeBytes)
+                                   : saturatingAdd(baseOffset, getObjectFullRangeEnd(obj));
             if (hasConstOffset)
             {
-                std::uint64_t mappedBegin = baseOffset;
-                std::uint64_t mappedEnd =
-                    writeSizeBytes > 0 ? saturatingAdd(baseOffset, writeSizeBytes)
-                                       : saturatingAdd(baseOffset, getObjectFullRangeEnd(obj));
                 std::uint64_t clippedBegin = 0;
                 std::uint64_t clippedEnd = 0;
                 if (clipRangeToObject(obj, mappedBegin, mappedEnd, clippedBegin, clippedEnd))
@@ -1863,10 +1872,6 @@ namespace ctrace::stack::analysis
 
             if (hasConstOffset)
             {
-                std::uint64_t mappedBegin = baseOffset;
-                std::uint64_t mappedEnd =
-                    writeSizeBytes > 0 ? saturatingAdd(baseOffset, writeSizeBytes)
-                                       : saturatingAdd(baseOffset, getObjectFullRangeEnd(obj));
                 std::uint64_t clippedBegin = 0;
                 std::uint64_t clippedEnd = 0;
                 if (clipRangeToObject(obj, mappedBegin, mappedEnd, clippedBegin, clippedEnd))
@@ -2913,9 +2918,9 @@ namespace ctrace::stack::analysis
                                     findStoredPointerForTrackedSlotBeforeCall(
                                         CB, objectIdx, mappedSlotOffset, tracked, DL))
                             {
-                                markKnownWriteOnPointerOperand(storedPtr, tracked, DL, initialized,
-                                                               writeSeen, currentSummary,
-                                                               slotWrite.writeSizeBytes);
+                                markKnownWriteOnPointerOperand(
+                                    storedPtr, tracked, DL, initialized, writeSeen, currentSummary,
+                                    slotWrite.writeSizeBytes, slotWrite.pointeeOffset);
                             }
 
                             if (currentSummary && isParamObject(obj) && obj.param)
@@ -2923,7 +2928,8 @@ namespace ctrace::stack::analysis
                                 PointerParamEffectSummary& current =
                                     getParamEffect(*currentSummary, *obj.param);
                                 addPointerSlotWriteEffect(current, mappedSlotOffset,
-                                                          slotWrite.writeSizeBytes);
+                                                          slotWrite.writeSizeBytes,
+                                                          slotWrite.pointeeOffset);
                             }
                         }
                     }
@@ -3839,7 +3845,8 @@ namespace ctrace::stack::analysis
                     addRange(dst.writeRanges, wr.begin, wr.end);
                 for (const UninitializedSummaryPointerSlotWrite& slotWrite : src.pointerSlotWrites)
                 {
-                    addPointerSlotWriteEffect(dst, slotWrite.slotOffset, slotWrite.writeSizeBytes);
+                    addPointerSlotWriteEffect(dst, slotWrite.slotOffset, slotWrite.writeSizeBytes,
+                                              slotWrite.pointeeOffset);
                 }
                 dst.hasUnknownReadBeforeWrite = src.hasUnknownReadBeforeWrite;
                 dst.hasUnknownWrite = src.hasUnknownWrite;
@@ -3873,7 +3880,7 @@ namespace ctrace::stack::analysis
                 for (const PointerSlotWriteEffect& slotWrite : effect.pointerSlotWrites)
                 {
                     exported.pointerSlotWrites.push_back(
-                        {slotWrite.slotOffset, slotWrite.writeSizeBytes});
+                        {slotWrite.slotOffset, slotWrite.writeSizeBytes, slotWrite.pointeeOffset});
                 }
                 exported.hasUnknownReadBeforeWrite = effect.hasUnknownReadBeforeWrite;
                 exported.hasUnknownWrite = effect.hasUnknownWrite;
@@ -3986,7 +3993,8 @@ namespace ctrace::stack::analysis
             for (std::size_t i = 0; i < lhs.size(); ++i)
             {
                 if (lhs[i].slotOffset != rhs[i].slotOffset ||
-                    lhs[i].writeSizeBytes != rhs[i].writeSizeBytes)
+                    lhs[i].writeSizeBytes != rhs[i].writeSizeBytes ||
+                    lhs[i].pointeeOffset != rhs[i].pointeeOffset)
                 {
                     return false;
                 }
@@ -4038,7 +4046,8 @@ namespace ctrace::stack::analysis
                                  [&](const UninitializedSummaryPointerSlotWrite& existing)
                                  {
                                      return existing.slotOffset == slotWrite.slotOffset &&
-                                            existing.writeSizeBytes == slotWrite.writeSizeBytes;
+                                            existing.writeSizeBytes == slotWrite.writeSizeBytes &&
+                                            existing.pointeeOffset == slotWrite.pointeeOffset;
                                  });
                 if (it == dst.pointerSlotWrites.end())
                 {
