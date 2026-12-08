@@ -24,6 +24,11 @@ Notable changes are grouped by release. See [all releases](https://github.com/Co
   computed. A function that gives such a call its own size, as it is or lowered, keeps that in
   its summary: the buffer of a caller that gives it zero is reported too, in the same file or in
   another one analyzed with it.
+- The uninitialized-variable analysis forgets what a local held when its lifetime starts again or
+  ends (`llvm.lifetime.start`, `llvm.lifetime.end`), as LLVM defines them. Optimized IR marks them
+  where a local of a loop body is used again in the next round, as one piece of code: reading the
+  new buffer before anything writes it is reported, and so is a read once the lifetime has ended.
+  Both were read as one lifetime.
 - `ConstParameterNotModified` leaves the parameters of a function used as a callback as they
   are (#217). Such a function is called through a pointer to function, whose type sets the types
   of its parameters: the `const` that was suggested for them did not compile. This covers a
