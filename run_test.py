@@ -3014,7 +3014,9 @@ def check_uninitialized_va_list_on_targets() -> bool:
     reading it is reported, and these stay reported: a va_arg or a va_copy that reads a va_list
     before its va_start, the field that follows a va_list in a structure, and a va_list that
     nothing starts. That last one is a read where the va_list is loaded or copied for the call,
-    and a variable never initialized where the call is given its address.
+    and a variable never initialized where the call is given its address. The same holds in IR
+    optimized without debug information, where the address of a va_list inside a structure, or
+    inside an element of an array of them, is an offset in bytes.
     """
     title = "va_start and va_copy on the va_list of three targets"
     kept = [
@@ -3024,6 +3026,7 @@ def check_uninitialized_va_list_on_targets() -> bool:
         "reads_past_leading_list",
     ]
     never_started = ["logs_without_start"]
+    past_fields = ["reads_past_inner_list", "reads_past_leading_list", "reads_past_second_inner_list"]
     reads = _check_cross_tu_rule(
         f"{title}, reads",
         "uninitialized-variable",
@@ -3033,6 +3036,12 @@ def check_uninitialized_va_list_on_targets() -> bool:
             ("arm64 macOS", ["on-arm64-darwin.ll"], sorted(kept + never_started)),
             ("x86_64 Linux", ["on-x86_64-linux.ll"], kept),
             ("aarch64 Linux", ["on-aarch64-linux.ll"], sorted(kept + never_started)),
+            (
+                "arm64 macOS, optimized",
+                ["on-arm64-darwin-optimized.ll"],
+                sorted(past_fields + ["reads_inner_list_before_start"]),
+            ),
+            ("x86_64 Linux, optimized", ["on-x86_64-linux-optimized.ll"], past_fields),
         ],
         [],
     )
@@ -3045,6 +3054,8 @@ def check_uninitialized_va_list_on_targets() -> bool:
             ("arm64 macOS", ["on-arm64-darwin.ll"], []),
             ("x86_64 Linux", ["on-x86_64-linux.ll"], never_started),
             ("aarch64 Linux", ["on-aarch64-linux.ll"], []),
+            ("arm64 macOS, optimized", ["on-arm64-darwin-optimized.ll"], []),
+            ("x86_64 Linux, optimized", ["on-x86_64-linux-optimized.ll"], []),
         ],
         [],
     )
