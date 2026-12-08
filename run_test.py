@@ -3110,6 +3110,33 @@ def check_uninitialized_va_list_cross_tu() -> bool:
     return reads and never_initialized
 
 
+def check_uninitialized_va_list_holder_cross_tu() -> bool:
+    """
+    On 32-bit PowerPC Linux, a function of another file copies a va_list into the one of its
+    caller through a pointer that a structure holds. Its summary keeps where each field of the
+    va_list starts: the caller's va_arg is not reported, and its read of the reserved bytes, which
+    va_copy leaves without a value there, is, whatever the sort order.
+    """
+    title = "a va_list that a function of another file copies through a structure"
+    reads = _check_cross_tu_rule(
+        f"{title}, reads",
+        "uninitialized-variable",
+        "cross-tu-uninitialized-va-list-holder-",
+        "UninitializedLocalRead",
+        [("def and use", ["def.ll", "use.ll"], ["reserved_of_copy_through_holder_cross_tu"])],
+        [("use sorted first", ["use.ll", "def.ll"], ["reserved_of_copy_through_holder_cross_tu"])],
+    )
+    never_initialized = _check_cross_tu_rule(
+        f"{title}, variables never initialized",
+        "uninitialized-variable",
+        "cross-tu-uninitialized-va-list-holder-",
+        "UninitializedLocalVariable",
+        [("def and use", ["def.ll", "use.ll"], [])],
+        [("use sorted first", ["use.ll", "def.ll"], [])],
+    )
+    return reads and never_initialized
+
+
 def check_const_param_cross_tu() -> bool:
     """
     #157: a pointer passed only to a function defined in another file, whose parameter points to
@@ -6501,6 +6528,7 @@ def main() -> int:
         check_uninitialized_cross_tu_no_effect,
         check_uninitialized_va_list_on_targets,
         check_uninitialized_va_list_cross_tu,
+        check_uninitialized_va_list_holder_cross_tu,
         check_uninitialized_snprintf_cross_tu,
         check_uninitialized_snprintf_sized_cross_tu,
         check_uninitialized_snprintf_promoted_size,
