@@ -3217,6 +3217,85 @@ def check_uninitialized_snprintf_octal_cross_tu() -> bool:
     )
 
 
+def _check_uninitialized_rules_exactly(
+    title: str, fixture: str, expected: list[tuple[str, str, int]]
+) -> bool:
+    """
+    Runs the analyzer over one fixture of uninitialized-variable in both passes. The check is
+    strict: the diagnostics of the uninitialized rules are exactly the expected ones, rule,
+    function and line, once each.
+    """
+    print(f"=== Testing {title} ===")
+    path = RUN_CONFIG.test_dir / "uninitialized-variable" / fixture
+    smt_args = [
+        "--smt=on",
+        "--smt-backend=z3",
+        "--smt-mode=single",
+        f"--smt-rules={','.join(_all_smt_rules())}",
+        f"--smt-timeout-ms={SMT_FIXTURE_TIMEOUT_MS}",
+    ]
+    ok = True
+    for pass_name, pass_args in (("default", []), ("smt-z3", smt_args)):
+        result = run_analyzer([str(path), "--format=json", *pass_args])
+        try:
+            diagnostics = json.loads(result.stdout or "").get("diagnostics", [])
+        except json.JSONDecodeError:
+            output = (result.stdout or "") + (result.stderr or "")
+            ok = fail_check(f"{pass_name}: no JSON output", output)
+            continue
+        found = sorted(
+            (
+                str(d.get("ruleId", "")),
+                str(d.get("location", {}).get("function", "")),
+                int(d.get("location", {}).get("startLine", 0) or 0),
+            )
+            for d in diagnostics
+            if str(d.get("ruleId", "")).startswith("UninitializedLocal")
+        )
+        if found == expected:
+            reads = ", ".join(f"{function}:{line}" for _, function, line in found)
+            print(f"  ✅ {pass_name}: {reads}")
+        else:
+            ok = fail_check(f"{pass_name}: expected {expected}, got {found}")
+    print()
+    return ok
+
+
+def check_uninitialized_lifetime_markers() -> bool:
+    """
+    In optimized IR, a local of a loop body is used again in the next round as one piece of code,
+    between llvm.lifetime.end and llvm.lifetime.start. A local whose lifetime starts again holds
+    nothing of what was written before, and one whose lifetime ended is dead: reading it is
+    reported. A round that writes its own buffer before reading it is not.
+    """
+    return _check_uninitialized_rules_exactly(
+        "reads of a local whose lifetime starts or ends again",
+        "uninitialized-local-lifetime-markers.ll",
+        [
+            ("UninitializedLocalRead", "reads_buffer_after_its_lifetime", 40),
+            ("UninitializedLocalRead", "reads_new_buffer_after_fill", 11),
+        ],
+    )
+
+
+def check_uninitialized_snprintf_checked_lifetime() -> bool:
+    """
+    A check of the result of snprintf says nothing of a buffer whose lifetime starts again after
+    the call, before the check or after it: its read stays reported. Where the buffer keeps one
+    lifetime from the call to the read, in a function or in each round of a loop, the read is not
+    reported.
+    """
+    return _check_uninitialized_rules_exactly(
+        "reads after a check of snprintf's result, across lifetimes of a buffer",
+        "uninitialized-local-snprintf-checked-lifetime.ll",
+        [
+            ("UninitializedLocalRead", "reads_after_check_in_next_round", 13),
+            ("UninitializedLocalRead", "reads_after_check_of_previous_round", 30),
+            ("UninitializedLocalRead", "reads_new_buffer_after_success", 44),
+        ],
+    )
+
+
 def check_uninitialized_snprintf_promoted_size() -> bool:
     """
     A size that mem2reg promoted to a register is followed as one that a local holds: the buffer is
@@ -6420,6 +6499,8 @@ def main() -> int:
         check_uninitialized_snprintf_sized_cross_tu,
         check_uninitialized_snprintf_promoted_size,
         check_uninitialized_snprintf_octal_cross_tu,
+        check_uninitialized_lifetime_markers,
+        check_uninitialized_snprintf_checked_lifetime,
         check_const_param_cross_tu,
         check_const_param_contract_message_across_files,
         check_const_param_callback_cross_tu,
