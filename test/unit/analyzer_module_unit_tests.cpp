@@ -754,6 +754,106 @@ namespace
         return report.failures == 0;
     }
 
+    /// va_start and va_copy write the va_list of the target, or of the calling convention that
+    /// the function asks for, as clang declares it and LLVM lowers them: each byte of the
+    /// va_list that they write is initialized; the reserved bytes of a 32-bit PowerPC va_list,
+    /// which they leave as they are, and the byte after the va_list are not. Without a known
+    /// target, the write is one pointer, and the bytes after it stay uninitialized.
+    bool testUninitializedVaListBytesFollowTarget(TestReport& report)
+    {
+        using namespace ctrace::stack::analysis;
+        struct Case
+        {
+            const char* triple;
+            const char* dataLayout;
+            const char* convention;
+            const char* intrinsic;
+            unsigned size;
+            std::set<unsigned> unwritten;
+        };
+        const Case cases[] = {
+            {"x86_64-unknown-linux-gnu", "e", "", "va_start", 24, {}},
+            {"x86_64-unknown-linux-gnu", "e", "", "va_copy", 24, {}},
+            {"x86_64-unknown-linux-gnu", "e", "win64cc", "va_start", 8, {}},
+            {"x86_64-unknown-linux-gnu", "e", "win64cc", "va_copy", 8, {}},
+            {"x86_64-pc-windows-msvc", "e", "", "va_start", 8, {}},
+            {"x86_64-pc-windows-msvc", "e", "x86_64_sysvcc", "va_start", 24, {}},
+            {"x86_64-unknown-uefi", "e", "", "va_start", 8, {}},
+            {"x86_64-unknown-linux-gnux32", "e-p:32:32", "", "va_start", 16, {}},
+            {"i686-unknown-linux-gnu", "e-p:32:32", "", "va_start", 4, {}},
+            {"aarch64-unknown-linux-gnu", "e", "", "va_start", 32, {}},
+            {"aarch64-unknown-linux-gnu", "e", "", "va_copy", 32, {}},
+            {"aarch64-unknown-linux-gnu", "e", "win64cc", "va_start", 8, {}},
+            {"aarch64-unknown-linux-gnu", "e", "win64cc", "va_copy", 32, {}},
+            {"aarch64-pc-windows-msvc", "e", "", "va_start", 8, {}},
+            {"arm64-apple-macosx15.0.0", "e", "", "va_start", 8, {}},
+            {"arm64_32-apple-watchos", "e-p:32:32", "", "va_start", 4, {}},
+            {"powerpc-unknown-linux-gnu", "E-p:32:32", "", "va_start", 12, {2, 3}},
+            {"powerpc-unknown-linux-gnu", "E-p:32:32", "", "va_copy", 12, {2, 3}},
+            {"powerpcle-unknown-linux-gnu", "e-p:32:32", "", "va_start", 12, {2, 3}},
+            {"powerpc-ibm-aix", "E-p:32:32", "", "va_start", 4, {}},
+            {"s390x-unknown-linux-gnu", "E", "", "va_start", 32, {}},
+            {"s390x-ibm-zos", "E", "", "va_start", 8, {}},
+            {"s390x-ibm-zos", "E", "", "va_copy", 8, {}},
+            {"s390x-ibm-zos-elf", "E", "", "va_start", 32, {}},
+            {"hexagon-unknown-linux-musl", "e-p:32:32", "", "va_start", 12, {}},
+            {"hexagon-unknown-elf", "e-p:32:32", "", "va_start", 4, {}},
+            {"xtensa-unknown-elf", "e-p:32:32", "", "va_start", 12, {}},
+            {"riscv64-unknown-linux-gnu", "e", "", "va_start", 8, {}},
+            {"", "e", "", "va_start", 8, {}},
+        };
+        const auto analyzeAll = [](const llvm::Function&) { return true; };
+        for (const Case& c : cases)
+        {
+            const std::string call = std::string(c.intrinsic) == "va_copy"
+                                         ? "call void @llvm.va_copy.p0(ptr %object, ptr %source)"
+                                         : "call void @llvm.va_start.p0(ptr %object)";
+            const auto readAt = [&](unsigned offset)
+            {
+                return "define " + std::string(c.convention) + " i8 @read_" +
+                       std::to_string(offset) +
+                       "(ptr %source, ...) {\n"
+                       "  %object = alloca [64 x i8], align 16\n  " +
+                       call + "\n  %byte = getelementptr inbounds i8, ptr %object, i64 " +
+                       std::to_string(offset) +
+                       "\n  %value = load i8, ptr %byte\n  ret i8 %value\n}\n";
+            };
+            std::string ir = std::string("target datalayout = \"") + c.dataLayout +
+                             "\"\ntarget triple = \"" + c.triple +
+                             "\"\ndeclare void @llvm.va_start.p0(ptr)\n"
+                             "declare void @llvm.va_copy.p0(ptr, ptr)\n";
+            std::set<std::string> expected{"read_" + std::to_string(c.size)};
+            for (unsigned offset = 0; offset <= c.size; ++offset)
+            {
+                ir += readAt(offset);
+                if (c.unwritten.count(offset))
+                    expected.insert("read_" + std::to_string(offset));
+            }
+            const std::string label = std::string("Uninitialized va_list: ") + c.intrinsic +
+                                      " on " + (*c.triple ? c.triple : "no target") +
+                                      (*c.convention ? std::string(", ") + c.convention : "") +
+                                      " writes " + std::to_string(c.size) + " bytes" +
+                                      (c.unwritten.empty() ? "" : " but its reserved bytes");
+            llvm::LLVMContext context;
+            llvm::SMDiagnostic error;
+            const std::unique_ptr<llvm::Module> module =
+                llvm::parseAssemblyString(ir, error, context);
+            if (!module)
+            {
+                report.expect(false, label + ": the IR does not parse");
+                continue;
+            }
+            std::set<std::string> reported;
+            for (const UninitializedLocalReadIssue& issue :
+                 analyzeUninitializedLocalReads(*module, analyzeAll, nullptr))
+            {
+                reported.insert(issue.funcName);
+            }
+            report.expect(reported == expected, label);
+        }
+        return report.failures == 0;
+    }
+
     bool testUninitializedSummaryKeysAreLinkerSymbols(const std::filesystem::path& repoRoot,
                                                       TestReport& report)
     {
@@ -4027,6 +4127,7 @@ int main(int argc, char** argv)
     (void)testLinkerSymbolName(report);
     (void)testParameterDebugBinding(repoRoot, report);
     (void)testUninitializedSummaryKeysAreLinkerSymbols(repoRoot, report);
+    (void)testUninitializedVaListBytesFollowTarget(report);
     (void)testUninitializedIncompleteSummaries(repoRoot, report);
     (void)testUninitializedIncompleteSummariesInOneFile(repoRoot, report);
     (void)testCrossTUDriverMarksUnconvergedCycles(report);
