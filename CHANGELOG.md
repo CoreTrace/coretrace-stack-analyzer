@@ -16,7 +16,9 @@ Notable changes are grouped by release. See [all releases](https://github.com/Co
   or string, a width or a precision taken from an argument, a string that is not a literal, a
   floating-point number. Where the result of the call was compared and found to be zero or more,
   the call succeeded: these conversions count too for the least they print, and so do as many
-  characters as the result is known to be. The other bytes do not count, as the formatted text
+  characters as the result is known to be, in the buffer that the call wrote. In optimized IR,
+  the buffer of a loop body used again in the next round, before the check or after it, is
+  another one, whose reads stay reported. The other bytes do not count, as the formatted text
   decides how many are written: reading the last one, or sending the whole buffer to `write`, is
   still reported. A call with a size of zero writes nothing, and the report stays: the size is a
   constant of zero, or a value that is zero wherever the call runs, whether it is held in a
