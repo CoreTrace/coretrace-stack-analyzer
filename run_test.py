@@ -3196,6 +3196,27 @@ def check_uninitialized_snprintf_sized_cross_tu() -> bool:
     )
 
 
+def check_uninitialized_snprintf_octal_cross_tu() -> bool:
+    """
+    A function that writes an octal number in the alternative form through snprintf always writes
+    a digit and the terminator, for its callers in another file too, whatever the sort order:
+    reading the second byte is not reported. Without the alternative form a zero prints no digit:
+    the read is reported. The caller's file alone presumes that both functions write, and reports
+    nothing.
+    """
+    return _check_cross_tu_rule(
+        "uninitialized summaries of the bytes that an octal format of snprintf writes, across files",
+        "uninitialized-variable",
+        "cross-tu-uninitialized-snprintf-octal-",
+        "UninitializedLocalRead",
+        [
+            ("use alone", ["use.c"], []),
+            ("def and use", ["def.c", "use.c"], ["second_of_plain_mode_cross_tu"]),
+        ],
+        [("use sorted first", ["use.c", "def.c"], ["second_of_plain_mode_cross_tu"])],
+    )
+
+
 def check_uninitialized_snprintf_promoted_size() -> bool:
     """
     A size that mem2reg promoted to a register is followed as one that a local holds: the buffer is
@@ -6398,6 +6419,7 @@ def main() -> int:
         check_uninitialized_snprintf_cross_tu,
         check_uninitialized_snprintf_sized_cross_tu,
         check_uninitialized_snprintf_promoted_size,
+        check_uninitialized_snprintf_octal_cross_tu,
         check_const_param_cross_tu,
         check_const_param_contract_message_across_files,
         check_const_param_callback_cross_tu,
