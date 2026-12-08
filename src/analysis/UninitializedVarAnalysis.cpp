@@ -3089,6 +3089,70 @@ namespace ctrace::stack::analysis
             }
         }
 
+        // va_arg and va_copy read the `fields` of the va_list at `list`.
+        static void noteReadOfVaList(const llvm::Instruction& I, const llvm::Value* list,
+                                     llvm::ArrayRef<VaListField> fields,
+                                     const TrackedObjectContext& tracked,
+                                     const llvm::DataLayout& DL, const InitRangeState& initialized,
+                                     llvm::BitVector* readBeforeInitSeen,
+                                     FunctionSummary* currentSummary,
+                                     std::vector<UninitializedLocalReadIssue>* emittedIssues)
+        {
+            MemoryAccess access;
+            const bool hasRange = resolveAccessFromPointer(
+                list, fields.back().offset + fields.back().size, tracked, DL, access);
+            std::uint64_t offset = 0;
+            bool hasConstOffset = false;
+            if (!hasRange && !resolveTrackedObjectBase(list, tracked, DL, access.objectIdx, offset,
+                                                       hasConstOffset))
+            {
+                return;
+            }
+
+            const TrackedMemoryObject& obj = tracked.objects[access.objectIdx];
+            const RangeSet& written = initialized[access.objectIdx];
+            llvm::SmallVector<VaListField, 2> unwritten;
+            for (const VaListField& field : hasRange ? fields : llvm::ArrayRef<VaListField>())
+            {
+                if (!isRangeCoveredRespectingNonPaddingLayout(
+                        obj, written, access.begin + field.offset,
+                        access.begin + field.offset + field.size))
+                {
+                    unwritten.push_back(field);
+                }
+            }
+            const bool isInitialized =
+                hasRange ? unwritten.empty()
+                         : classifyInitState(written, getObjectFullRangeEnd(obj)) ==
+                               InitLatticeState::Init;
+            if (isInitialized)
+                return;
+
+            if (isAllocaObject(obj))
+            {
+                if (emittedIssues && shouldEmitAllocaIssue(obj))
+                {
+                    emittedIssues->push_back({I.getFunction()->getName().str(),
+                                              getTrackedObjectName(obj), &I, 0, 0, "",
+                                              UninitializedLocalIssueKind::ReadBeforeDefiniteInit});
+                }
+                if (readBeforeInitSeen && access.objectIdx < readBeforeInitSeen->size())
+                    readBeforeInitSeen->set(access.objectIdx);
+                return;
+            }
+
+            if (!currentSummary || !obj.param)
+                return;
+            PointerParamEffectSummary& effect = getParamEffect(*currentSummary, *obj.param);
+            for (const VaListField& field : unwritten)
+            {
+                addRange(effect.readBeforeWriteRanges, access.begin + field.offset,
+                         access.begin + field.offset + field.size);
+            }
+            if (!hasRange)
+                effect.hasUnknownReadBeforeWrite = true;
+        }
+
         // va_copy copies the bytes between the fields of the va_list at `source`, the reserved
         // bytes of 32-bit PowerPC, as they are: those of `destination` hold a value where those
         // of the source do.
@@ -3256,7 +3320,8 @@ namespace ctrace::stack::analysis
                 return;
             }
 
-            // va_start and va_copy fill the fields of the va_list they are given.
+            // va_start and va_copy fill the fields of the va_list they are given, va_copy from
+            // the one it reads.
             if (const auto* II = llvm::dyn_cast<llvm::IntrinsicInst>(&I))
             {
                 const llvm::Intrinsic::ID id = II->getIntrinsicID();
@@ -3266,6 +3331,8 @@ namespace ctrace::stack::analysis
                     const llvm::Value* list = II->getArgOperand(0);
                     if (id == llvm::Intrinsic::vacopy)
                     {
+                        noteReadOfVaList(I, II->getArgOperand(1), fields, tracked, DL, initialized,
+                                         readBeforeInitSeen, currentSummary, emittedIssues);
                         copyVaListGaps(list, II->getArgOperand(1), fields, tracked, DL, initialized,
                                        writeSeen, currentSummary);
                     }
@@ -3276,6 +3343,16 @@ namespace ctrace::stack::analysis
                     }
                     return;
                 }
+            }
+
+            // Where the target keeps va_arg as an instruction, it reads the va_list it advances.
+            if (const auto* VA = llvm::dyn_cast<llvm::VAArgInst>(&I))
+            {
+                noteReadOfVaList(I, VA->getPointerOperand(),
+                                 vaListFields(*I.getFunction(), llvm::Intrinsic::vastart, DL),
+                                 tracked, DL, initialized, readBeforeInitSeen, currentSummary,
+                                 emittedIssues);
+                return;
             }
 
             auto* MI = llvm::dyn_cast<llvm::MemIntrinsic>(&I);
