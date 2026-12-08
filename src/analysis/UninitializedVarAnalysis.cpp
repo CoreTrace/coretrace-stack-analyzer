@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "analysis/UninitializedVarAnalysis.hpp"
+#include "analysis/FunctionFacts.hpp"
 #include "analysis/ParameterDebugBinding.hpp"
 #include "analysis/AnalyzerUtils.hpp"
+#include "analysis/PromotedValues.hpp"
 
 #include <algorithm>
 #include <array>
@@ -9,6 +11,7 @@
 #include <cctype>
 #include <cstdint>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -81,11 +84,99 @@ namespace ctrace::stack::analysis
             std::uint64_t reservedFlags : 63 = 0;
         };
 
+        // The value that @value extends, which is zero exactly when @value is.
+        static const llvm::Value* withoutExtension(const llvm::Value* value)
+        {
+            while (llvm::isa<llvm::ZExtInst>(value) || llvm::isa<llvm::SExtInst>(value))
+                value = llvm::cast<llvm::CastInst>(value)->getOperand(0);
+            return value;
+        }
+
+        // What the analysis asks about the values of a function, answered by LLVM's analyses:
+        // ScalarEvolution on a copy of the module where the locals live in registers
+        // (PromotedValues) and, for a value that stays in memory, the write that last reaches
+        // its load (FunctionFacts). Each is built on the first question that needs it.
+        class ValueFacts final
+        {
+          public:
+            ValueFacts(const llvm::Function& function,
+                       const std::function<PromotedValues&()>& promotedValues)
+                : function_(function), promotedValues_(promotedValues)
+            {
+            }
+
+            // Whether @value is zero wherever @at runs.
+            bool isZeroAt(const llvm::Instruction& at, const llvm::Value* value) const
+            {
+                value = withoutExtension(value);
+                if (const auto* constant = llvm::dyn_cast<llvm::ConstantInt>(value))
+                    return constant->isZero();
+                if (!value->getType()->isIntegerTy())
+                    return false;
+                if (promotedValues_().provesWithin(at, *value, 0, 1))
+                    return true;
+
+                const auto* load = llvm::dyn_cast<llvm::LoadInst>(value);
+                if (!load)
+                    return false;
+                // Only read: FunctionFacts takes a mutable function for the analyses it builds.
+                if (!memory_)
+                    memory_ =
+                        std::make_unique<FunctionFacts>(const_cast<llvm::Function&>(function_));
+                const auto* read =
+                    llvm::dyn_cast_or_null<llvm::ConstantInt>(memory_->constantReadBy(*load));
+                return read && read->isZero();
+            }
+
+            // The parameter of the function that leaves @value at zero, wherever @at runs,
+            // whenever it is zero itself. Null when there is none.
+            const llvm::Argument* parameterThatZeroes(const llvm::Instruction& at,
+                                                      const llvm::Value* value) const
+            {
+                value = withoutExtension(value);
+                if (llvm::isa<llvm::Constant>(value) || !value->getType()->isIntegerTy())
+                    return nullptr;
+                return promotedValues_().parameterThatZeroes(at, *value);
+            }
+
+          private:
+            const llvm::Function& function_;
+            const std::function<PromotedValues&()>& promotedValues_;
+            mutable std::unique_ptr<FunctionFacts> memory_;
+        };
+
+        // The promoted copy of a module, made on the first question about its values.
+        struct LazyPromotedValues final
+        {
+            explicit LazyPromotedValues(const llvm::Module& module)
+                : get(
+                      [this, &module]() -> PromotedValues&
+                      {
+                          if (!promoted)
+                          {
+                              promoted = std::make_unique<PromotedValues>(
+                                  module, [](const llvm::Function&) { return true; },
+                                  PromotedValues::SameReads::Merged);
+                          }
+                          return *promoted;
+                      })
+            {
+            }
+
+            LazyPromotedValues(const LazyPromotedValues&) = delete;
+            LazyPromotedValues& operator=(const LazyPromotedValues&) = delete;
+
+            mutable std::unique_ptr<PromotedValues> promoted;
+            std::function<PromotedValues&()> get;
+        };
+
         struct TrackedObjectContext
         {
             std::vector<TrackedMemoryObject> objects;
             llvm::DenseMap<const llvm::AllocaInst*, unsigned> allocaIndex;
             llvm::DenseMap<const llvm::Argument*, unsigned> paramIndex;
+            // Set for the whole analysis of the function.
+            const ValueFacts* values = nullptr;
         };
 
         struct MemoryAccess
@@ -116,7 +207,10 @@ namespace ctrace::stack::analysis
             std::vector<PointerSlotWriteEffect> pointerSlotWrites;
             std::uint64_t hasUnknownReadBeforeWrite : 1 = false;
             std::uint64_t hasUnknownWrite : 1 = false;
-            std::uint64_t reservedFlags : 62 = 0;
+            // See UninitializedSummaryParamEffect::hasWriteSizedByParam.
+            std::uint64_t hasWriteSizedByParam : 1 = false;
+            std::uint64_t writeSizeParam : 16 = 0;
+            std::uint64_t reservedFlags : 45 = 0;
 
             bool operator==(const PointerParamEffectSummary& other) const
             {
@@ -124,12 +218,14 @@ namespace ctrace::stack::analysis
                        writeRanges == other.writeRanges &&
                        pointerSlotWrites == other.pointerSlotWrites &&
                        hasUnknownReadBeforeWrite == other.hasUnknownReadBeforeWrite &&
-                       hasUnknownWrite == other.hasUnknownWrite;
+                       hasUnknownWrite == other.hasUnknownWrite &&
+                       hasWriteSizedByParam == other.hasWriteSizedByParam &&
+                       writeSizeParam == other.writeSizeParam;
             }
 
             bool hasAnyEffect() const
             {
-                return hasUnknownReadBeforeWrite || hasUnknownWrite ||
+                return hasUnknownReadBeforeWrite || hasUnknownWrite || hasWriteSizedByParam ||
                        !readBeforeWriteRanges.empty() || !writeRanges.empty() ||
                        !pointerSlotWrites.empty();
             }
@@ -1364,6 +1460,24 @@ namespace ctrace::stack::analysis
             }
         }
 
+        // Records in @effect a write whose size is the parameter @sizeParam of the function.
+        // Sized by two parameters, or by one that the summary cannot name, the write is one of
+        // unknown size.
+        static void addWriteSizedByParam(PointerParamEffectSummary& effect, unsigned sizeParam)
+        {
+            constexpr unsigned greatestSizeParam = 0xffff;
+            if (effect.hasUnknownWrite)
+                return;
+            if (sizeParam > greatestSizeParam ||
+                (effect.hasWriteSizedByParam && effect.writeSizeParam != sizeParam))
+            {
+                effect.hasUnknownWrite = true;
+                return;
+            }
+            effect.hasWriteSizedByParam = true;
+            effect.writeSizeParam = sizeParam;
+        }
+
         static void mergeParamEffect(PointerParamEffectSummary& dst,
                                      const PointerParamEffectSummary& src)
         {
@@ -1376,6 +1490,8 @@ namespace ctrace::stack::analysis
                 addPointerSlotWriteEffect(dst, slotWrite.slotOffset, slotWrite.writeSizeBytes);
             }
             dst.hasUnknownReadBeforeWrite |= src.hasUnknownReadBeforeWrite;
+            if (src.hasWriteSizedByParam)
+                addWriteSizedByParam(dst, src.writeSizeParam);
             dst.hasUnknownWrite |= src.hasUnknownWrite;
         }
 
@@ -1454,6 +1570,8 @@ namespace ctrace::stack::analysis
                     }
                     dstEffect.hasUnknownReadBeforeWrite = srcEffect.hasUnknownReadBeforeWrite;
                     dstEffect.hasUnknownWrite = srcEffect.hasUnknownWrite;
+                    dstEffect.hasWriteSizedByParam = srcEffect.hasWriteSizedByParam;
+                    dstEffect.writeSizeParam = srcEffect.writeSizeParam;
                 }
 
                 trimTrailingEmptyParamEffects(summary);
@@ -1774,11 +1892,14 @@ namespace ctrace::stack::analysis
             }
         }
 
+        // With @sizedBy, the write is one whose size is that parameter of the function: it
+        // writes nothing when the parameter is zero, which the summary keeps for the callers.
         static void markPotentialWriteOnPointerOperand(const llvm::Value* ptrOperand,
                                                        const TrackedObjectContext& tracked,
                                                        const llvm::DataLayout& DL,
                                                        llvm::BitVector* writeSeen,
-                                                       FunctionSummary* currentSummary)
+                                                       FunctionSummary* currentSummary,
+                                                       const llvm::Argument* sizedBy = nullptr)
         {
             if (!ptrOperand || !ptrOperand->getType()->isPointerTy())
                 return;
@@ -1800,8 +1921,13 @@ namespace ctrace::stack::analysis
                 return;
             }
 
-            if (currentSummary && isParamObject(obj) && obj.param)
-                getParamEffect(*currentSummary, *obj.param).hasUnknownWrite = true;
+            if (!currentSummary || !isParamObject(obj) || !obj.param)
+                return;
+            PointerParamEffectSummary& effect = getParamEffect(*currentSummary, *obj.param);
+            if (sizedBy)
+                addWriteSizedByParam(effect, sizedBy->getArgNo());
+            else
+                effect.hasUnknownWrite = true;
         }
 
         static std::uint64_t inferWriteSizeFromPointerOperand(const llvm::Value* ptrOperand,
@@ -2283,10 +2409,12 @@ namespace ctrace::stack::analysis
 
                 // A plus or a space puts a sign before every signed number.
                 std::uint64_t sign = 0;
+                bool isAlternate = false;
                 for (; i < format.size() && llvm::StringRef("-+ #0").contains(format[i]); ++i)
                 {
                     if (format[i] == '+' || format[i] == ' ')
                         sign = 1;
+                    isAlternate = isAlternate || format[i] == '#';
                 }
                 std::uint64_t width = 0;
                 std::uint64_t precision = 0;
@@ -2311,10 +2439,15 @@ namespace ctrace::stack::analysis
                     printed = sign + (hasPrecision ? precision : 1);
                     break;
                 case 'u':
-                case 'o':
                 case 'x':
                 case 'X':
                     printed = hasPrecision ? precision : 1;
+                    break;
+                // The alternative form of an octal number raises its precision until its first
+                // digit is a zero: a zero under a precision of zero still prints one digit.
+                case 'o':
+                    printed =
+                        std::max<std::uint64_t>(hasPrecision ? precision : 1, isAlternate ? 1 : 0);
                     break;
                 // A wide character counts for nothing: that the null one prints a byte is not
                 // relied on.
@@ -2403,8 +2536,10 @@ namespace ctrace::stack::analysis
         // and the C library of macOS; the standard does not say. Beyond it they write what a
         // literal format always prints, and its terminator, within the size. With two sizes the
         // call counts as a write of the destination, of no known byte: one that is not a
-        // constant, which may be zero, and one over INT_MAX, with which musl 1.2.3 fails before
-        // it writes anything.
+        // constant and is not known to be zero where the call runs (ValueFacts), which may still
+        // be zero, and one over INT_MAX, with which musl 1.2.3 fails before it writes anything.
+        // When the first is zero whenever a parameter of the function is, the summary keeps
+        // which one: a caller that gives zero for it gets no write.
         static bool tryApplyBoundedFormatDeclarationWriteEffects(
             const llvm::CallBase& CB, const llvm::Function* callee,
             const TrackedObjectContext& tracked, const llvm::DataLayout& DL,
@@ -2421,12 +2556,17 @@ namespace ctrace::stack::analysis
                 return false;
 
             const llvm::Value* dest = CB.getArgOperand(0);
-            const auto* sizeConst = llvm::dyn_cast<llvm::ConstantInt>(CB.getArgOperand(1));
+            const llvm::Value* size = CB.getArgOperand(1);
+            if (tracked.values->isZeroAt(CB, size))
+                return true;
+            const auto* sizeConst = llvm::dyn_cast<llvm::ConstantInt>(size);
             if (!sizeConst || sizeConst->getValue().ugt(greatestBoundedFormatSize))
             {
-                markPotentialWriteOnPointerOperand(dest, tracked, DL, writeSeen, currentSummary);
+                markPotentialWriteOnPointerOperand(
+                    dest, tracked, DL, writeSeen, currentSummary,
+                    sizeConst ? nullptr : tracked.values->parameterThatZeroes(CB, size));
             }
-            else if (!sizeConst->isZero())
+            else
             {
                 const std::uint64_t alwaysWritten = boundedFormatWrittenBytes(
                     CB, calleeName, sizeConst->getZExtValue(), std::nullopt);
@@ -3142,9 +3282,30 @@ namespace ctrace::stack::analysis
                     }
                 }
 
-                if (writeWasUnknown && currentSummary && isParamObject(obj) && obj.param)
+                // A write sized by another argument writes nothing where that argument is zero.
+                // Where it is a parameter of this function, its summary keeps which one.
+                const llvm::Argument* sizedBy = nullptr;
+                if (!effect->hasUnknownWrite && effect->hasWriteSizedByParam)
                 {
-                    getParamEffect(*currentSummary, *obj.param).hasUnknownWrite = true;
+                    const llvm::Value* size = effect->writeSizeParam < callArgCount
+                                                  ? CB.getArgOperand(effect->writeSizeParam)
+                                                  : nullptr;
+                    if (!size || !tracked.values->isZeroAt(CB, size))
+                    {
+                        wroteSomething = true;
+                        sizedBy = size ? tracked.values->parameterThatZeroes(CB, size) : nullptr;
+                        writeWasUnknown = writeWasUnknown || !sizedBy;
+                    }
+                }
+
+                if (currentSummary && isParamObject(obj) && obj.param)
+                {
+                    PointerParamEffectSummary& current =
+                        getParamEffect(*currentSummary, *obj.param);
+                    if (writeWasUnknown)
+                        current.hasUnknownWrite = true;
+                    else if (sizedBy)
+                        addWriteSizedByParam(current, sizedBy->getArgNo());
                 }
 
                 if (wroteSomething && writeSeen && isAllocaObject(obj) &&
@@ -3563,12 +3724,15 @@ namespace ctrace::stack::analysis
                                     const ExternalSummaryMapByName* externalSummariesByName,
                                     const CalleeSymbolNameMap* calleeSymbolNames,
                                     unsigned fixpointIterationLimit, FunctionSummary* outSummary,
-                                    std::vector<UninitializedLocalReadIssue>* outIssues)
+                                    std::vector<UninitializedLocalReadIssue>* outIssues,
+                                    const std::function<PromotedValues&()>& promotedValues)
         {
             TrackedObjectContext tracked;
             collectTrackedObjects(F, DL, tracked);
             if (tracked.objects.empty())
                 return;
+            const ValueFacts values(F, promotedValues);
+            tracked.values = &values;
 
             const unsigned trackedCount = static_cast<unsigned>(tracked.objects.size());
 
@@ -3818,7 +3982,8 @@ namespace ctrace::stack::analysis
         static FunctionSummaryMap computeFunctionSummaries(
             llvm::Module& mod, const std::function<bool(const llvm::Function&)>& shouldAnalyze,
             const ExternalSummaryMapByName* externalSummariesByName,
-            const CalleeSymbolNameMap* calleeSymbolNames, unsigned fixpointIterationLimit)
+            const CalleeSymbolNameMap* calleeSymbolNames, unsigned fixpointIterationLimit,
+            const std::function<PromotedValues&()>& promotedValues)
         {
             FunctionSummaryMap summaries;
             llvm::SmallVector<const llvm::Function*, 64> analysisFunctions;
@@ -3871,7 +4036,8 @@ namespace ctrace::stack::analysis
 
                     FunctionSummary next = makeEmptySummary(*func);
                     analyzeFunction(*func, mod.getDataLayout(), summaries, externalSummariesByName,
-                                    calleeSymbolNames, fixpointIterationLimit, &next, nullptr);
+                                    calleeSymbolNames, fixpointIterationLimit, &next, nullptr,
+                                    promotedValues);
                     FunctionSummary& cur = summaries[func];
                     if (!(cur == next))
                     {
@@ -3985,6 +4151,8 @@ namespace ctrace::stack::analysis
                 }
                 dst.hasUnknownReadBeforeWrite = src.hasUnknownReadBeforeWrite;
                 dst.hasUnknownWrite = src.hasUnknownWrite;
+                dst.hasWriteSizedByParam = src.hasWriteSizedByParam;
+                dst.writeSizeParam = src.writeSizeParam;
             }
             trimTrailingEmptyParamEffects(out);
             out.complete = publicSummary.complete;
@@ -4017,6 +4185,10 @@ namespace ctrace::stack::analysis
                 }
                 exported.hasUnknownReadBeforeWrite = effect.hasUnknownReadBeforeWrite;
                 exported.hasUnknownWrite = effect.hasUnknownWrite;
+                // It counts when the write is not one of unknown size: left out otherwise.
+                exported.hasWriteSizedByParam =
+                    effect.hasWriteSizedByParam && !effect.hasUnknownWrite;
+                exported.writeSizeParam = exported.hasWriteSizedByParam ? effect.writeSizeParam : 0;
                 out.paramEffects.push_back(std::move(exported));
             }
 
@@ -4024,8 +4196,8 @@ namespace ctrace::stack::analysis
             {
                 const UninitializedSummaryParamEffect& tail = out.paramEffects.back();
                 if (tail.hasUnknownReadBeforeWrite || tail.hasUnknownWrite ||
-                    !tail.readBeforeWriteRanges.empty() || !tail.writeRanges.empty() ||
-                    !tail.pointerSlotWrites.empty())
+                    tail.hasWriteSizedByParam || !tail.readBeforeWriteRanges.empty() ||
+                    !tail.writeRanges.empty() || !tail.pointerSlotWrites.empty())
                 {
                     break;
                 }
@@ -4083,8 +4255,8 @@ namespace ctrace::stack::analysis
         static bool isEmptyPublicParamEffect(const UninitializedSummaryParamEffect& effect)
         {
             return !effect.hasUnknownReadBeforeWrite && !effect.hasUnknownWrite &&
-                   effect.readBeforeWriteRanges.empty() && effect.writeRanges.empty() &&
-                   effect.pointerSlotWrites.empty();
+                   !effect.hasWriteSizedByParam && effect.readBeforeWriteRanges.empty() &&
+                   effect.writeRanges.empty() && effect.pointerSlotWrites.empty();
         }
 
         static std::size_t effectivePublicParamEffectCount(const UninitializedSummaryFunction& fn)
@@ -4135,6 +4307,8 @@ namespace ctrace::stack::analysis
         {
             return lhs.hasUnknownReadBeforeWrite == rhs.hasUnknownReadBeforeWrite &&
                    lhs.hasUnknownWrite == rhs.hasUnknownWrite &&
+                   lhs.hasWriteSizedByParam == rhs.hasWriteSizedByParam &&
+                   lhs.writeSizeParam == rhs.writeSizeParam &&
                    rangesEqual(lhs.readBeforeWriteRanges, rhs.readBeforeWriteRanges) &&
                    rangesEqual(lhs.writeRanges, rhs.writeRanges) &&
                    pointerSlotWritesEqual(lhs.pointerSlotWrites, rhs.pointerSlotWrites);
@@ -4188,6 +4362,27 @@ namespace ctrace::stack::analysis
             if (src.hasUnknownWrite && !dst.hasUnknownWrite)
             {
                 dst.hasUnknownWrite = true;
+                changed = true;
+            }
+            // A write sized by a parameter gives way to one of unknown size, and so do two
+            // that are sized by different parameters.
+            if (dst.hasUnknownWrite)
+            {
+                changed |= dst.hasWriteSizedByParam;
+                dst.hasWriteSizedByParam = false;
+                dst.writeSizeParam = 0;
+            }
+            else if (src.hasWriteSizedByParam && !dst.hasWriteSizedByParam)
+            {
+                dst.hasWriteSizedByParam = true;
+                dst.writeSizeParam = src.writeSizeParam;
+                changed = true;
+            }
+            else if (src.hasWriteSizedByParam && dst.writeSizeParam != src.writeSizeParam)
+            {
+                dst.hasUnknownWrite = true;
+                dst.hasWriteSizedByParam = false;
+                dst.writeSizeParam = 0;
                 changed = true;
             }
             return changed;
@@ -4326,8 +4521,10 @@ namespace ctrace::stack::analysis
         {
             externalMap = &preparedExternal->opaque->summariesByName;
         }
-        FunctionSummaryMap summaries = computeFunctionSummaries(
-            mod, shouldSummarize, externalMap, calleeSymbolNames, fixpointIterationLimit);
+        const LazyPromotedValues promotedValues(mod);
+        FunctionSummaryMap summaries =
+            computeFunctionSummaries(mod, shouldSummarize, externalMap, calleeSymbolNames,
+                                     fixpointIterationLimit, promotedValues.get);
         return exportSummaryIndexForModule(mod, summaries);
     }
 
@@ -4432,9 +4629,10 @@ namespace ctrace::stack::analysis
         { return summaryScope.find(&F) != summaryScope.end(); };
         const CalleeSymbolNameMap calleeSymbolNames = buildCalleeSymbolNameMap(mod, summaryScope);
         const ExternalSummaryMapByName externalMap = importExternalSummaryMap(externalSummaries);
+        const LazyPromotedValues promotedValues(mod);
         FunctionSummaryMap summaries = computeFunctionSummaries(
             mod, shouldSummarize, externalMap.empty() ? nullptr : &externalMap, &calleeSymbolNames,
-            fixpointIterationLimit);
+            fixpointIterationLimit, promotedValues.get);
 
         for (const llvm::Function& F : mod)
         {
@@ -4445,7 +4643,7 @@ namespace ctrace::stack::analysis
 
             analyzeFunction(F, mod.getDataLayout(), summaries,
                             externalMap.empty() ? nullptr : &externalMap, &calleeSymbolNames,
-                            fixpointIterationLimit, nullptr, &issues);
+                            fixpointIterationLimit, nullptr, &issues, promotedValues.get);
         }
 
         return issues;

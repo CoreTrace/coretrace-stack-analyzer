@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "StackUsageAnalyzer.hpp"
 #include "analysis/AnalyzerUtils.hpp"
+#include "analysis/CompileCommands.hpp"
 #include "app/CrossTUSummaryDriver.hpp"
 #include "app/AnalyzerApp.hpp"
 #include "cli/ArgParser.hpp"
@@ -1919,6 +1920,258 @@ define i32 @entry_value(ptr %q) {
         return report.failures == 0;
     }
 
+    /// PromotedValues::parameterThatZeroes: the parameter that leaves a value at zero.
+    bool testPromotedValuesParameterThatZeroes(TestReport& report)
+    {
+        using ctrace::stack::analysis::PromotedValues;
+        llvm::LLVMContext context;
+        llvm::SMDiagnostic error;
+        // `sink(size)` with the size unchanged, lowered by `if (size > 64) size = 64;`, and
+        // replaced by `if (size == 0) size = 64;`, as -O0 writes them.
+        const std::unique_ptr<llvm::Module> module = llvm::parseAssemblyString(R"(
+declare void @sink(i64)
+define void @unchanged(i64 %size) {
+entry:
+  %size.addr = alloca i64
+  store i64 %size, ptr %size.addr
+  %v = load i64, ptr %size.addr
+  call void @sink(i64 %v)
+  ret void
+}
+define void @lowered(i64 %size) {
+entry:
+  %size.addr = alloca i64
+  store i64 %size, ptr %size.addr
+  %first = load i64, ptr %size.addr
+  %big = icmp ugt i64 %first, 64
+  br i1 %big, label %lower, label %call
+lower:
+  store i64 64, ptr %size.addr
+  br label %call
+call:
+  %v = load i64, ptr %size.addr
+  call void @sink(i64 %v)
+  ret void
+}
+define void @replaced(i64 %size) {
+entry:
+  %size.addr = alloca i64
+  store i64 %size, ptr %size.addr
+  %first = load i64, ptr %size.addr
+  %none = icmp eq i64 %first, 0
+  br i1 %none, label %set, label %call
+set:
+  store i64 64, ptr %size.addr
+  br label %call
+call:
+  %v = load i64, ptr %size.addr
+  call void @sink(i64 %v)
+  ret void
+}
+)",
+                                                                               error, context);
+        report.expect(module != nullptr, "parameterThatZeroes setup: the IR parses");
+        if (!module)
+            return false;
+
+        PromotedValues values(*module, [](const llvm::Function&) { return true; });
+        const auto zeroing = [&](const char* name) -> const llvm::Argument*
+        {
+            for (const llvm::Instruction& inst : llvm::instructions(*module->getFunction(name)))
+            {
+                if (const auto* call = llvm::dyn_cast<llvm::CallBase>(&inst))
+                    return values.parameterThatZeroes(*call, *call->getArgOperand(0));
+            }
+            return nullptr;
+        };
+        report.expect(zeroing("unchanged") == module->getFunction("unchanged")->getArg(0),
+                      "parameterThatZeroes: a parameter passed on unchanged is the one");
+        report.expect(zeroing("lowered") == module->getFunction("lowered")->getArg(0),
+                      "parameterThatZeroes: a parameter that is only lowered stays the one");
+        report.expect(zeroing("replaced") == nullptr,
+                      "parameterThatZeroes: a zero that is replaced leaves none");
+        return report.failures == 0;
+    }
+
+    /// PromotedValues::SameReads::Merged: two reads that no write separates are one value.
+    bool testPromotedValuesMergedReads(TestReport& report)
+    {
+        using ctrace::stack::analysis::PromotedValues;
+        llvm::LLVMContext context;
+        llvm::SMDiagnostic error;
+        // `if (request->size != 0) return; sink(request->size);`, without and with a call
+        // that may write the field between the two reads.
+        const std::unique_ptr<llvm::Module> module = llvm::parseAssemblyString(R"(
+declare void @sink(i64)
+declare void @refills(ptr)
+define void @twice(ptr %request) {
+entry:
+  %first = load i64, ptr %request
+  %some = icmp ne i64 %first, 0
+  br i1 %some, label %out, label %call
+call:
+  %second = load i64, ptr %request
+  call void @sink(i64 %second)
+  br label %out
+out:
+  ret void
+}
+define void @written_between(ptr %request) {
+entry:
+  %first = load i64, ptr %request
+  %some = icmp ne i64 %first, 0
+  br i1 %some, label %out, label %call
+call:
+  call void @refills(ptr %request)
+  %second = load i64, ptr %request
+  call void @sink(i64 %second)
+  br label %out
+out:
+  ret void
+}
+)",
+                                                                               error, context);
+        report.expect(module != nullptr, "merged reads setup: the IR parses");
+        if (!module)
+            return false;
+
+        // Whether @p values proves that what @p name gives to sink is zero.
+        const auto givesZero = [&](PromotedValues& values, const char* name)
+        {
+            for (const llvm::Instruction& inst : llvm::instructions(*module->getFunction(name)))
+            {
+                const auto* call = llvm::dyn_cast<llvm::CallBase>(&inst);
+                if (call && call->getCalledFunction() &&
+                    call->getCalledFunction()->getName() == "sink")
+                {
+                    return values.provesWithin(*call, *call->getArgOperand(0), 0, 1);
+                }
+            }
+            return false;
+        };
+        const auto all = [](const llvm::Function&) { return true; };
+        PromotedValues merged(*module, all, PromotedValues::SameReads::Merged);
+        PromotedValues separate(*module, all);
+        report.expect(givesZero(merged, "twice"),
+                      "merged reads: a comparison of the first read bounds the second");
+        report.expect(!givesZero(separate, "twice"),
+                      "merged reads: without merging, the second read is a value of its own");
+        report.expect(!givesZero(merged, "written_between"),
+                      "merged reads: a call that may write the memory separates the reads");
+        return report.failures == 0;
+    }
+
+    /// FunctionFacts::constantReadBy: the constant that the last write gives a load.
+    bool testFunctionFactsConstantReadBy(TestReport& report)
+    {
+        using ctrace::stack::analysis::FunctionFacts;
+        llvm::LLVMContext context;
+        llvm::SMDiagnostic error;
+        const std::unique_ptr<llvm::Module> module = llvm::parseAssemblyString(R"(
+%struct.request = type { i64, ptr }
+@never_set = internal global i64 0
+@set_elsewhere = internal global i64 0
+@shared = global i64 0
+declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
+define void @sets(i64 %given) {
+entry:
+  store i64 %given, ptr @set_elsewhere
+  ret void
+}
+define i64 @reads_never_set() {
+entry:
+  %v = load i64, ptr @never_set
+  ret i64 %v
+}
+define i64 @reads_set_elsewhere() {
+entry:
+  %v = load i64, ptr @set_elsewhere
+  ret i64 %v
+}
+define i64 @reads_shared() {
+entry:
+  %v = load i64, ptr @shared
+  ret i64 %v
+}
+define i64 @zeroed_field() {
+entry:
+  %request = alloca %struct.request
+  call void @llvm.memset.p0.i64(ptr %request, i8 0, i64 16, i1 false)
+  %user = getelementptr %struct.request, ptr %request, i32 0, i32 1
+  store ptr null, ptr %user
+  %size = getelementptr %struct.request, ptr %request, i32 0, i32 0
+  %v = load i64, ptr %size
+  ret i64 %v
+}
+define i64 @stored_whole() {
+entry:
+  %size = alloca i64
+  store i64 64, ptr %size
+  %v = load i64, ptr %size
+  ret i64 %v
+}
+define i64 @stored_in_part() {
+entry:
+  %size = alloca i64
+  store i64 256, ptr %size
+  store i8 0, ptr %size
+  %v = load i64, ptr %size
+  ret i64 %v
+}
+define i64 @merged(i1 %c) {
+entry:
+  %size = alloca i64
+  store i64 0, ptr %size
+  br i1 %c, label %set, label %read
+set:
+  store i64 64, ptr %size
+  br label %read
+read:
+  %v = load i64, ptr %size
+  ret i64 %v
+}
+)",
+                                                                               error, context);
+        report.expect(module != nullptr, "constantReadBy setup: the IR parses");
+        if (!module)
+            return false;
+
+        // What the load named %v of @p name reads: the constant, or nothing known.
+        const auto read = [&](const char* name) -> std::optional<std::uint64_t>
+        {
+            llvm::Function* function = module->getFunction(name);
+            const FunctionFacts facts(*function);
+            for (const llvm::Instruction& inst : llvm::instructions(*function))
+            {
+                const auto* load = llvm::dyn_cast<llvm::LoadInst>(&inst);
+                if (!load || load->getName() != "v")
+                    continue;
+                if (const auto* constant =
+                        llvm::dyn_cast_or_null<llvm::ConstantInt>(facts.constantReadBy(*load)))
+                {
+                    return constant->getZExtValue();
+                }
+            }
+            return std::nullopt;
+        };
+        report.expect(read("zeroed_field") == std::optional<std::uint64_t>(0),
+                      "constantReadBy: a field reads the zero of the memset that covers it, "
+                      "past a store to another field");
+        report.expect(read("stored_whole") == std::optional<std::uint64_t>(64),
+                      "constantReadBy: a load reads the constant last stored to its address");
+        report.expect(!read("stored_in_part"),
+                      "constantReadBy: a store that covers a part of the value gives nothing");
+        report.expect(!read("merged"), "constantReadBy: a merge of two writes gives nothing");
+        report.expect(read("reads_never_set") == std::optional<std::uint64_t>(0),
+                      "constantReadBy: a global of the module that nothing stores to reads "
+                      "the value it starts with");
+        report.expect(!read("reads_set_elsewhere"),
+                      "constantReadBy: a global that a function stores to gives nothing");
+        report.expect(!read("reads_shared"),
+                      "constantReadBy: a global that other modules may store to gives nothing");
+        return report.failures == 0;
+    }
+
     bool testPromotedValues(TestReport& report)
     {
         using ctrace::stack::analysis::IndexValues;
@@ -3606,6 +3859,57 @@ namespace
         return report.failures == 0;
     }
 
+    /// With -fno-integrated-cc1, the jobs of a compile command run as programs:
+    /// coretrace-compiler moves the process to the command's directory and leaves it there. The
+    /// load must bring the process back. A source without a compile command is compiled by its
+    /// relative path, from the directory the process is in: left in the command's directory,
+    /// the process no longer finds it.
+    bool testLoadLeavesTheProcessDirectory(TestReport& report)
+    {
+        char rootTemplate[] = "/tmp/ctrace-load-directory-XXXXXX";
+        if (mkdtemp(rootTemplate) == nullptr)
+        {
+            report.expect(false, "Load directory: no temporary directory");
+            return false;
+        }
+        std::error_code ec;
+        const std::filesystem::path start = std::filesystem::current_path(ec);
+        const std::filesystem::path root = std::filesystem::canonical(rootTemplate, ec);
+        const std::filesystem::path project = root / "project";
+        std::filesystem::create_directories(project, ec);
+        std::ofstream(project / "unit.c") << "int unit(void) { return 1; }\n";
+        std::ofstream(root / "host.c") << "int host(void) { return 2; }\n";
+        std::ofstream(project / "compile_commands.json")
+            << "[{\"directory\": \"" << project.string() << "\", \"file\": \"unit.c\", "
+            << "\"arguments\": [\"cc\", \"-fno-integrated-cc1\", \"-c\", \"unit.c\"]}]\n";
+
+        ctrace::stack::AnalysisConfig config;
+        std::string error;
+        config.compilationDatabase = ctrace::stack::analysis::CompilationDatabase::loadFromFile(
+            (project / "compile_commands.json").string(), error);
+        config.inputBaseDir = root.string();
+        const auto loads = [&](const char* source)
+        {
+            llvm::LLVMContext context;
+            llvm::SMDiagnostic err;
+            return ctrace::stack::analysis::loadModuleForAnalysis(source, config, context, err)
+                       .module != nullptr;
+        };
+
+        std::filesystem::current_path(root, ec);
+        const bool compiled = config.compilationDatabase && loads("project/unit.c");
+        const bool stayed =
+            std::filesystem::equivalent(std::filesystem::current_path(ec), root, ec);
+        const bool found = loads("host.c");
+        std::filesystem::current_path(start, ec);
+        std::filesystem::remove_all(root, ec);
+
+        report.expect(compiled, "Load directory: a command whose jobs run as programs compiles");
+        report.expect(stayed, "Load directory: the process is where it was before that load");
+        report.expect(found, "Load directory: a relative source without a command then compiles");
+        return compiled && stayed && found;
+    }
+
     /// A ring of pointer variables with one array source, as -O0 code leaves it: p0 = buf,
     /// p1 = p0, ..., p0 = p(n-1). Every pointer must find the array, however far from it; the
     /// order of the accesses must not change the alias paths; and the walk must finish on a
@@ -3732,6 +4036,9 @@ int main(int argc, char** argv)
     (void)testFunctionFactsClobberingAccess(repoRoot, report);
     (void)testTryGetConstFromValue(report);
     (void)testPromotedValues(report);
+    (void)testPromotedValuesParameterThatZeroes(report);
+    (void)testPromotedValuesMergedReads(report);
+    (void)testFunctionFactsConstantReadBy(report);
     (void)testIndexBoundsPerAccess(report);
     (void)testParamAccessSummary(report);
     (void)testSmtEncoderMemoryModel(repoRoot, report);
@@ -3743,6 +4050,7 @@ int main(int argc, char** argv)
     (void)testDuplicateIfIndexWidths(repoRoot, report);
     (void)testStackBufferPhiCycle(repoRoot, report);
     (void)testStackBufferPointerRing(report);
+    (void)testLoadLeavesTheProcessDirectory(report);
     (void)testResourceModelConditions(report);
     (void)testResourceRuleMatchesFunction(report);
     (void)testOwnershipFactCollector(repoRoot, report);

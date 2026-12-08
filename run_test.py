@@ -1744,6 +1744,237 @@ def check_compile_ir_format_switch() -> bool:
     return ok
 
 
+def _write_loading_sources(root: Path, count: int = 12) -> list[Path]:
+    """
+    Write `count` C files for the checks of the loading. Each one reads a global of its own before
+    any write, which the analyzer reports, calls the next one, and includes three standard
+    headers, so that its compilation lasts long enough to overlap the others'.
+    """
+    sources = []
+    for index in range(count):
+        callee = f"unit_{index + 1:02d}" if index + 1 < count else None
+        source = root / f"unit_{index:02d}.c"
+        source.write_text(
+            "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
+            f"int table_{index:02d}[4];\n"
+            + (f"int {callee}(int i);\n" if callee else "")
+            + f"int unit_{index:02d}(int i)\n{{\n    int s = 0;\n    s += table_{index:02d}[i & 3];\n"
+            + (f"    return s + {callee}(i);\n" if callee else "    return s;\n")
+            + "}\n"
+        )
+        sources.append(source)
+    return sources
+
+
+def _most_loads_at_once(timing_log: str) -> int:
+    """
+    The most inputs loading at once, from the log of --timing: an input logs `Compiling` when its
+    load starts, and `Bitcode parse done in` once its module is there.
+    """
+    in_flight = most = 0
+    for line in timing_log.splitlines():
+        if "Compiling " in line:
+            in_flight += 1
+            most = max(most, in_flight)
+        elif "Bitcode parse done in" in line:
+            in_flight -= 1
+    return most
+
+
+def check_loading_jobs() -> bool:
+    """
+    The inputs of a multi-file run load at once, their sources compiling in parallel, on fewer
+    workers than --jobs allows, as each compilation in progress holds its own memory: two when
+    the count is left to the machine (no --jobs, or --jobs=auto), and min(N, 4) with --jobs=N.
+    The bound holds without the cross-TU summaries that the options can turn off: every
+    multi-file run loads its inputs that way.
+    """
+    print("=== Testing how many inputs load at once ===")
+    automatic = min(2, os.cpu_count() or 1)
+    ok = True
+    with tempfile.TemporaryDirectory(prefix="ct_loading_jobs_") as tmp:
+        root = Path(tmp)
+        sources = _write_loading_sources(root)
+        analyzer = str(Path(RUN_CONFIG.analyzer).resolve())
+        for jobs, expected in (
+            ([], automatic),
+            (["--jobs=auto"], automatic),
+            (["--jobs=1"], 1),
+            (["--jobs=2"], 2),
+            (["--jobs=3"], 3),
+            (["--jobs=4"], 4),
+            (["--jobs=8"], 4),
+            (["--jobs=8", "--no-resource-cross-tu", "--no-uninitialized-cross-tu"], 4),
+        ):
+            label = " ".join(jobs) if jobs else "no --jobs"
+            try:
+                result = subprocess.run([analyzer, "--timing", *jobs, *map(str, sources)], cwd=root,
+                                        capture_output=True, text=True,
+                                        timeout=RUN_CONFIG.analyzer_timeout)
+            except subprocess.TimeoutExpired:
+                ok = fail_check(f"{label}: the analyzer timed out")
+                continue
+            started = result.stderr.count("Compiling ")
+            loaded = result.stderr.count("Bitcode parse done in")
+            if result.returncode != 0 or (started, loaded) != (len(sources), len(sources)):
+                ok = fail_check(f"{label}: exit code {result.returncode}, {started} loads started and "
+                                f"{loaded} done for {len(sources)} inputs", result.stderr)
+                continue
+            most = _most_loads_at_once(result.stderr)
+            if most != expected:
+                ok = fail_check(f"{label}: {most} at once, expected {expected}")
+                continue
+            print(f"  ✅ {label}: {most} at once")
+    print()
+    return ok
+
+
+def check_dump_ir_of_same_named_inputs() -> bool:
+    """
+    --dump-ir into a directory writes each input to <its file name>.ll. Inputs whose names are one
+    file there would share it, and the inputs that load at once would write it together. Each
+    must get a file of its own beside the others, named <its file name>.<suffix>.ll, the same
+    whatever the order of the inputs, that holds its own module and that the analyzer reads back.
+    That holds when the directories of two inputs differ by their case only, and when a source
+    directory has the name of an export. Inputs that share no name keep theirs. Arguments that
+    name one file are one input: the last of them, sorted, writes its file, once, as --timing
+    logs it, whether they spell its path in two ways or are the same argument twice.
+    """
+    print("=== Testing --dump-ir of inputs with the same file name ===")
+    ok = True
+    with tempfile.TemporaryDirectory(prefix="ct_dump_ir_names_") as tmp:
+        root = Path(tmp)
+        analyzer = str(Path(RUN_CONFIG.analyzer).resolve())
+
+        def function_of(source):
+            return "from_" + re.sub(r"\W", "_", source)
+
+        def exports(directory, inputs):
+            """Where a run wrote each module: {the functions it defines: [file]}, a file the
+            analyzer cannot read back counting as unreadable, and the arguments that wrote one,
+            under "written by"."""
+            out = root / directory
+            run = subprocess.run([analyzer, "--timing", "--jobs=2", f"--dump-ir={out}/", *inputs],
+                                 cwd=root, capture_output=True, text=True,
+                                 timeout=RUN_CONFIG.analyzer_timeout)
+            found = {"written by": sorted(re.findall(r"IR of (\S+) dumped to ", run.stderr))}
+            for export in sorted(path for path in out.rglob("*") if path.is_file()):
+                back = subprocess.run([analyzer, "--format=json", str(export)], cwd=root,
+                                      capture_output=True, text=True,
+                                      timeout=RUN_CONFIG.analyzer_timeout)
+                try:
+                    readable = back.returncode == 0 and "functions" in json.loads(back.stdout)
+                except json.JSONDecodeError:
+                    readable = False
+                defined = re.findall(r"^define [^@]*@(\w+)\(", export.read_text(), re.M)
+                holds = ",".join(sorted(defined)) if readable else "unreadable"
+                found.setdefault(holds, []).append(export.relative_to(out).as_posix())
+            return found
+
+        for label, inputs, keep_their_name in (
+            ("the same file name", ["a/unit.c", "b/unit.c"], []),
+            ("directories that differ by their case", ["x/A/unit.c", "y/a/unit.c"], []),
+            (
+                "a source directory named as an export",
+                ["one.c", "one.c.ll/foo.c", "other/foo.c"],
+                ["one.c"],
+            ),
+            ("different file names", ["a/unit.c", "a/other.c"], ["a/unit.c", "a/other.c"]),
+            ("one file under two paths", ["a/unit.c", "./a/unit.c"], ["a/unit.c"]),
+            ("one file given twice", ["a/unit.c", "a/unit.c"], ["a/unit.c"]),
+            (
+                "one file under two paths and another of its name",
+                ["a/unit.c", "./a/unit.c", "b/unit.c"],
+                [],
+            ),
+        ):
+            # A file under each of its spellings; the greatest one is the last one sorted.
+            spellings = {}
+            for argument in inputs:
+                spellings.setdefault(os.path.normpath(argument), []).append(argument)
+            for source in spellings:
+                (root / source).parent.mkdir(parents=True, exist_ok=True)
+                (root / source).write_text(
+                    f"int {function_of(source)}(int value) {{ return value; }}\n"
+                )
+            expected = {
+                function_of(source): [
+                    Path(source).name + (".ll" if source in keep_their_name else ".<suffix>.ll")
+                ]
+                for source in spellings
+            }
+            expected["written by"] = sorted(max(written) for written in spellings.values())
+            directory = re.sub(r"\W", "-", label)
+            try:
+                found = exports(directory, inputs)
+                swapped = exports(directory + "-swapped", inputs[::-1])
+            except subprocess.TimeoutExpired:
+                found = swapped = {"timeout": []}
+            # The suffix comes from the path of the input: any eight hexadecimal digits here.
+            named = {
+                holds: [re.sub(r"\.[0-9a-f]{8}\.ll$", ".<suffix>.ll", name) for name in names]
+                for holds, names in found.items()
+            }
+            if named == expected and swapped == found:
+                print(f"  ✅ {label}: {found}")
+            else:
+                print(f"  ❌ {label}: {found}, in the other order {swapped}, expected {expected}")
+                ok = False
+    print()
+    return ok
+
+
+def check_reports_of_an_empty_and_a_filled_compile_ir_cache() -> bool:
+    """
+    A multi-file run gives the diagnostics and the functions of a run that loads its inputs one
+    at a time without a cache, when its inputs load at once from an empty compile IR cache, which
+    they fill together, and when they load from the cache they filled.
+    """
+    print("=== Testing the reports of an empty and a filled compile IR cache ===")
+    ok = True
+    with tempfile.TemporaryDirectory(prefix="ct_loading_cache_") as tmp:
+        root = Path(tmp)
+        sources = _write_loading_sources(root)
+        analyzer = str(Path(RUN_CONFIG.analyzer).resolve())
+
+        def run(*args):
+            try:
+                result = subprocess.run(
+                    [analyzer, "--timing", "--format=json", *args, *map(str, sources)], cwd=root,
+                    capture_output=True, text=True, timeout=RUN_CONFIG.analyzer_timeout)
+                payload = json.loads(result.stdout)
+            except (subprocess.TimeoutExpired, json.JSONDecodeError):
+                return None, 0
+            # A diagnostic's id follows its place in the report, which is not compared.
+            report = (
+                sorted(json.dumps({key: value for key, value in d.items() if key != "id"}, sort_keys=True)
+                       for d in payload.get("diagnostics", [])),
+                sorted(json.dumps(f, sort_keys=True) for f in payload.get("functions", [])),
+            )
+            return report, result.stderr.count("Compilation cache hit for")
+
+        reference, _ = run("--jobs=1")
+        if reference is None or not all(reference):
+            print("  ❌ no diagnostics or no functions without a cache, at --jobs=1")
+            print()
+            return False
+        for index, jobs in enumerate(([], ["--jobs=4"])):
+            label = jobs[0] if jobs else "no --jobs"
+            cache = f"--compile-ir-cache-dir={root / f'compile-ir-{index}'}"
+            for state, expected_hits in (("an empty cache", 0), ("the cache it filled", len(sources))):
+                report, hits = run(*jobs, cache)
+                if report == reference and hits == expected_hits:
+                    print(f"  ✅ {label}, {state}: the report of a run without a cache, "
+                          f"{hits} of {len(sources)} inputs read from the cache")
+                else:
+                    ok = False
+                    print(f"  ❌ {label}, {state}: the report of a run without a cache: "
+                          f"{report == reference}; {hits} inputs read from the cache, "
+                          f"expected {expected_hits}")
+    print()
+    return ok
+
+
 def check_pipeline_subscriber_rollout_parity() -> bool:
     """
     Integration check: diagnostics must remain stable when toggling the
@@ -2942,6 +3173,63 @@ def check_uninitialized_snprintf_cross_tu() -> bool:
             ("def and use", ["def.c", "use.c"], ["measures_cross_tu"]),
         ],
         [("use sorted first", ["use.c", "def.c"], ["measures_cross_tu"])],
+    )
+
+
+def check_uninitialized_snprintf_sized_cross_tu() -> bool:
+    """
+    A function that gives its size to snprintf writes nothing when it is given zero, for its
+    callers in another file too, whatever the sort order: the buffer of the caller that gives zero
+    is reported as never initialized, and not that of the caller that gives a size. The caller's
+    file alone presumes that the function writes, and reports nothing.
+    """
+    return _check_cross_tu_rule(
+        "uninitialized summaries of functions that give their size to snprintf, across files",
+        "uninitialized-variable",
+        "cross-tu-uninitialized-snprintf-sized-",
+        "UninitializedLocalVariable",
+        [
+            ("use alone", ["use.c"], []),
+            ("def and use", ["def.c", "use.c"], ["measures_given_zero_cross_tu"]),
+        ],
+        [("use sorted first", ["use.c", "def.c"], ["measures_given_zero_cross_tu"])],
+    )
+
+
+def check_uninitialized_snprintf_octal_cross_tu() -> bool:
+    """
+    A function that writes an octal number in the alternative form through snprintf always writes
+    a digit and the terminator, for its callers in another file too, whatever the sort order:
+    reading the second byte is not reported. Without the alternative form a zero prints no digit:
+    the read is reported. The caller's file alone presumes that both functions write, and reports
+    nothing.
+    """
+    return _check_cross_tu_rule(
+        "uninitialized summaries of the bytes that an octal format of snprintf writes, across files",
+        "uninitialized-variable",
+        "cross-tu-uninitialized-snprintf-octal-",
+        "UninitializedLocalRead",
+        [
+            ("use alone", ["use.c"], []),
+            ("def and use", ["def.c", "use.c"], ["second_of_plain_mode_cross_tu"]),
+        ],
+        [("use sorted first", ["use.c", "def.c"], ["second_of_plain_mode_cross_tu"])],
+    )
+
+
+def check_uninitialized_snprintf_promoted_size() -> bool:
+    """
+    A size that mem2reg promoted to a register is followed as one that a local holds: the buffer is
+    reported as never initialized where a comparison leaves the size at zero on every path to the
+    call, and not where it leaves it positive.
+    """
+    return _check_cross_tu_rule(
+        "a size of snprintf held in a register, in IR that mem2reg promoted",
+        "uninitialized-variable",
+        "uninitialized-local-snprintf-zero-size-",
+        "UninitializedLocalVariable",
+        [("promoted", ["promoted.ll"], ["measures_where_size_is_zero_promoted"])],
+        [],
     )
 
 
@@ -6107,6 +6395,9 @@ def main() -> int:
         check_unresolved_call_max_stack,
         check_cycle_max_stack,
         check_compile_ir_format_switch,
+        check_loading_jobs,
+        check_dump_ir_of_same_named_inputs,
+        check_reports_of_an_empty_and_a_filled_compile_ir_cache,
         check_pipeline_subscriber_rollout_parity,
         check_pipeline_timing_traversal_instrumentation,
         check_only_func_uninitialized,
@@ -6126,6 +6417,9 @@ def main() -> int:
         check_uninitialized_cross_tu,
         check_uninitialized_cross_tu_no_effect,
         check_uninitialized_snprintf_cross_tu,
+        check_uninitialized_snprintf_sized_cross_tu,
+        check_uninitialized_snprintf_promoted_size,
+        check_uninitialized_snprintf_octal_cross_tu,
         check_const_param_cross_tu,
         check_const_param_contract_message_across_files,
         check_const_param_callback_cross_tu,

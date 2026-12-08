@@ -60,5 +60,14 @@ void sends_reply(int fd)
     write(fd, reply, 3);
 }
 
+// The alternative form of an octal number always has a leading zero: one digit at least, under a
+// precision of zero too.
+char digit_or_terminator_of_alternate_octal(unsigned value)
+{
+    char digits[16];
+    snprintf(digits, sizeof(digits), "%#.0o", value);
+    return digits[1];
+}
+
 // not contains: potential read of uninitialized local variable
 // not contains: may expose uninitialized bytes

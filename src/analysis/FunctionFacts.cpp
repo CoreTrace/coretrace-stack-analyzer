@@ -4,6 +4,7 @@
 #include <llvm/Analysis/AliasAnalysis.h>
 #include <llvm/Analysis/AssumptionCache.h>
 #include <llvm/Analysis/BasicAliasAnalysis.h>
+#include <llvm/Analysis/ConstantFolding.h>
 #include <llvm/Analysis/LazyValueInfo.h>
 #include <llvm/Analysis/MemoryBuiltins.h>
 #include <llvm/Analysis/MemorySSA.h>
@@ -13,8 +14,11 @@
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Module.h>
 #include <llvm/TargetParser/Triple.h>
+#include <llvm/Transforms/Utils/GlobalStatus.h>
+#include <llvm/Transforms/Utils/VNCoercion.h>
 
 namespace ctrace::stack::analysis
 {
@@ -55,6 +59,30 @@ namespace ctrace::stack::analysis
             llvm::AAResults aliasAnalysis;
             std::unique_ptr<llvm::MemorySSA> memorySSA;
         };
+
+        /// The value that @p load reads from a global that still holds what it starts with:
+        /// one of the module alone, that nothing stores to and whose address goes nowhere
+        /// that LLVM does not follow. Null otherwise.
+        const llvm::Constant* startingValueReadBy(const llvm::LoadInst& load,
+                                                  const llvm::DataLayout& dataLayout)
+        {
+            llvm::APInt offset(dataLayout.getIndexTypeSizeInBits(load.getPointerOperandType()), 0);
+            const auto* global = llvm::dyn_cast<llvm::GlobalVariable>(
+                load.getPointerOperand()->stripAndAccumulateConstantOffsets(
+                    dataLayout, offset, /*AllowNonInbounds=*/true));
+            if (!global || !global->hasLocalLinkage() || !global->hasDefinitiveInitializer())
+                return nullptr;
+
+            llvm::GlobalStatus status;
+            if (llvm::GlobalStatus::analyzeGlobal(global, status) ||
+                status.StoredType > llvm::GlobalStatus::InitializerStored)
+            {
+                return nullptr;
+            }
+            return llvm::ConstantFoldLoadFromConst(
+                const_cast<llvm::Constant*>(global->getInitializer()), load.getType(), offset,
+                dataLayout);
+        }
     } // namespace
 
     struct FunctionFacts::Impl final
@@ -178,6 +206,43 @@ namespace ctrace::stack::analysis
                 impl.dominatorTree);
         }
         return impl.memoryModel->memorySSA->getWalker()->getClobberingMemoryAccess(&load);
+    }
+
+    const llvm::Constant* FunctionFacts::constantReadBy(const llvm::LoadInst& load) const
+    {
+        if (!load.isSimple())
+            return nullptr;
+        const llvm::DataLayout& dataLayout = impl_->dataLayout;
+        if (const llvm::Constant* starting = startingValueReadBy(load, dataLayout))
+            return starting;
+
+        const auto* write = llvm::dyn_cast_or_null<llvm::MemoryDef>(clobberingAccess(load));
+        llvm::Instruction* writer = write ? write->getMemoryInst() : nullptr;
+        if (!writer)
+            return nullptr;
+
+        llvm::Type* type = load.getType();
+        auto* pointer = const_cast<llvm::Value*>(load.getPointerOperand());
+        if (auto* store = llvm::dyn_cast<llvm::StoreInst>(writer))
+        {
+            auto* stored = llvm::dyn_cast<llvm::Constant>(store->getValueOperand());
+            if (!stored)
+                return nullptr;
+            const int offset =
+                llvm::VNCoercion::analyzeLoadFromClobberingStore(type, pointer, store, dataLayout);
+            return offset < 0 ? nullptr
+                              : llvm::VNCoercion::getConstantValueForLoad(
+                                    stored, static_cast<unsigned>(offset), type, dataLayout);
+        }
+        if (auto* intrinsic = llvm::dyn_cast<llvm::MemIntrinsic>(writer))
+        {
+            const int offset = llvm::VNCoercion::analyzeLoadFromClobberingMemInst(
+                type, pointer, intrinsic, dataLayout);
+            return offset < 0 ? nullptr
+                              : llvm::VNCoercion::getConstantMemInstValueForLoad(
+                                    intrinsic, static_cast<unsigned>(offset), type, dataLayout);
+        }
+        return nullptr;
     }
 
     void FunctionFacts::loadsReadingStore(const llvm::StoreInst& store,

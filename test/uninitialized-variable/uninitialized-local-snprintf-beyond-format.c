@@ -47,6 +47,14 @@ void sends_too_much(int fd)
     write(fd, reply, 5);
 }
 
+// Without the alternative form, an octal zero under a precision of zero prints no digit.
+char reads_after_no_octal_digit(unsigned value)
+{
+    char digits[16];
+    snprintf(digits, sizeof(digits), "%.0o", value);
+    return digits[1];
+}
+
 // at line 10, column 12
 // [ !!Warn ] potential read of uninitialized local variable 'text'
 // ↳ this load may execute before any definite initialization on all control-flow paths
@@ -70,3 +78,7 @@ void sends_too_much(int fd)
 // at line 47, column 5
 // [ !!Warn ] potential information leak: local variable 'reply' may expose uninitialized bytes through external sink 'write'
 // ↳ transmitted range is not fully initialized on all control-flow paths
+
+// at line 55, column 12
+// [ !!Warn ] potential read of uninitialized local variable 'digits'
+// ↳ this load may execute before any definite initialization on all control-flow paths

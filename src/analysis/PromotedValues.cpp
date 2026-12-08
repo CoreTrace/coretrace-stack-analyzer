@@ -7,8 +7,12 @@
 
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/SmallVector.h>
+#include <llvm/Analysis/AliasAnalysis.h>
 #include <llvm/Analysis/AssumptionCache.h>
+#include <llvm/Analysis/BasicAliasAnalysis.h>
 #include <llvm/Analysis/LoopInfo.h>
+#include <llvm/Analysis/MemoryLocation.h>
+#include <llvm/Analysis/MemorySSA.h>
 #include <llvm/Analysis/PostDominators.h>
 #include <llvm/Analysis/ScalarEvolution.h>
 #include <llvm/Analysis/ScalarEvolutionExpressions.h>
@@ -99,6 +103,62 @@ namespace ctrace::stack::analysis
 
             DominatorTree dominators(function);
             PromoteMemToReg(slots, dominators);
+        }
+
+        /// Replaces a read of memory by an earlier read of the same address and type that no
+        /// write separates from it: the earlier one dominates it, and MemorySSA gives both the
+        /// same clobber. ScalarEvolution then sees one value where the program reads twice, so
+        /// a comparison of the first read bounds the second.
+        void mergeSameReads(Function& function, const TargetLibraryInfoImpl& libraryInfoImpl)
+        {
+            SmallVector<LoadInst*, 16> reads;
+            for (Instruction& I : instructions(function))
+            {
+                if (auto* read = dyn_cast<LoadInst>(&I); read && read->isSimple())
+                    reads.push_back(read);
+            }
+            if (reads.size() < 2)
+                return;
+
+            // (later read, the earlier one it is)
+            SmallVector<std::pair<LoadInst*, LoadInst*>, 8> same;
+            {
+                TargetLibraryInfo libraryInfo(libraryInfoImpl, &function);
+                AssumptionCache assumptions(function);
+                DominatorTree dominators(function);
+                BasicAAResult basicAliases(function.getDataLayout(), function, libraryInfo,
+                                           assumptions, &dominators);
+                AAResults aliases(libraryInfo);
+                aliases.addAAResult(basicAliases);
+                MemorySSA memory(function, &aliases, &dominators);
+
+                // The reads kept so far, by the write that last reaches them.
+                DenseMap<const MemoryAccess*, SmallVector<LoadInst*, 4>> kept;
+                for (LoadInst* read : reads)
+                {
+                    SmallVector<LoadInst*, 4>& earlierReads =
+                        kept[memory.getWalker()->getClobberingMemoryAccess(read)];
+                    LoadInst* const* earlier =
+                        find_if(earlierReads,
+                                [&](LoadInst* candidate)
+                                {
+                                    return candidate->getType() == read->getType() &&
+                                           dominators.dominates(candidate, read) &&
+                                           aliases.alias(MemoryLocation::get(candidate),
+                                                         MemoryLocation::get(read)) ==
+                                               AliasResult::MustAlias;
+                                });
+                    if (earlier == earlierReads.end())
+                        earlierReads.push_back(read);
+                    else
+                        same.emplace_back(read, *earlier);
+                }
+            }
+            for (const auto& [later, earlier] : same)
+            {
+                later->replaceAllUsesWith(earlier);
+                later->eraseFromParent();
+            }
         }
 
         /// True when @p block provably never runs: a loop around it exits in its header
@@ -241,10 +301,11 @@ namespace ctrace::stack::analysis
     {
         // The copy starts with declarations only: a function body is copied on its first
         // query and dropped at the next function's, so the copy costs one function at a time.
-        Impl(const Module& module, const std::function<bool(const Function&)>& shouldCopy)
+        Impl(const Module& module, const std::function<bool(const Function&)>& shouldCopy,
+             SameReads sameReads)
             : libraryInfo(Triple(module.getTargetTriple())),
               copy(CloneModule(module, valueMap, [](const GlobalValue*) { return false; })),
-              shouldCopy(shouldCopy)
+              shouldCopy(shouldCopy), sameReads(sameReads)
         {
         }
 
@@ -292,6 +353,8 @@ namespace ctrace::stack::analysis
 
             sanitize(*copied);
             promote(*copied);
+            if (sameReads == SameReads::Merged)
+                mergeSameReads(*copied, libraryInfo);
             function = std::make_unique<PromotedFunction>(*copied, libraryInfo);
             return function.get();
         }
@@ -318,14 +381,16 @@ namespace ctrace::stack::analysis
         ValueToValueMapTy valueMap;
         std::unique_ptr<Module> copy;
         std::function<bool(const Function&)> shouldCopy;
+        SameReads sameReads;
         const Function* current = nullptr;
         Function* body = nullptr; // the copy of `current` while it has a body
         std::unique_ptr<PromotedFunction> function;
     };
 
     PromotedValues::PromotedValues(const llvm::Module& module,
-                                   const std::function<bool(const llvm::Function&)>& shouldCopy)
-        : impl_(std::make_unique<Impl>(module, shouldCopy))
+                                   const std::function<bool(const llvm::Function&)>& shouldCopy,
+                                   SameReads sameReads)
+        : impl_(std::make_unique<Impl>(module, shouldCopy, sameReads))
     {
     }
 
@@ -405,5 +470,39 @@ namespace ctrace::stack::analysis
                                        scev.getConstant(type, lower, /*isSigned=*/true), at) &&
                scev.isKnownPredicateAt(ICmpInst::ICMP_SLT, indexValue,
                                        scev.getConstant(type, upper, /*isSigned=*/true), at);
+    }
+
+    const llvm::Argument* PromotedValues::parameterThatZeroes(const llvm::Instruction& access,
+                                                              const llvm::Value& value)
+    {
+        const Function& original = *access.getFunction();
+        PromotedFunction* promoted = impl_->promoted(original);
+        const auto* at = dyn_cast_or_null<Instruction>(impl_->copyOf(&access));
+        const Value* copied = impl_->copyOf(&value);
+        if (!promoted || !at || !copied || !copied->getType()->isIntegerTy())
+            return nullptr;
+
+        ScalarEvolution& scev = promoted->scev;
+        const SCEV* expression = scev.getSCEVAtScope(scev.getSCEV(const_cast<Value*>(copied)),
+                                                     promoted->loops.getLoopFor(at->getParent()));
+        for (Argument& parameter : promoted->function.args())
+        {
+            if (!parameter.getType()->isIntegerTy())
+                continue;
+            const bool isUsed =
+                SCEVExprContains(expression,
+                                 [&](const SCEV* part)
+                                 {
+                                     const auto* unknown = dyn_cast<SCEVUnknown>(part);
+                                     return unknown && unknown->getValue() == &parameter;
+                                 });
+            if (!isUsed)
+                continue;
+            ValueToSCEVMapTy asZero;
+            asZero[&parameter] = scev.getZero(parameter.getType());
+            if (SCEVParameterRewriter::rewrite(expression, scev, asZero)->isZero())
+                return original.getArg(parameter.getArgNo());
+        }
+        return nullptr;
     }
 } // namespace ctrace::stack::analysis
