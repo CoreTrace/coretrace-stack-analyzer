@@ -28,6 +28,7 @@
 #include <llvm/BinaryFormat/Dwarf.h>
 #include <llvm/IR/Argument.h>
 #include <llvm/IR/CFG.h>
+#include <llvm/IR/CallingConv.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DataLayout.h>
 #include <llvm/IR/DebugInfo.h>
@@ -37,6 +38,7 @@
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Value.h>
+#include <llvm/TargetParser/Triple.h>
 
 #include <coretrace/logger.hpp>
 
@@ -3019,6 +3021,105 @@ namespace ctrace::stack::analysis
             }
         }
 
+        // Bytes of a va_list that va_start and va_copy write and va_arg reads.
+        struct VaListField
+        {
+            std::uint64_t offset = 0;
+            std::uint64_t size = 0;
+        };
+
+        // The fields of the va_list that `intrinsic`, llvm.va_start or llvm.va_copy, writes in
+        // `F`, as clang declares the va_list and LLVM lowers the intrinsic: those of the target,
+        // or of the calling convention that `F` asks for. On x86-64, the Win64 convention (ms_abi,
+        // and the default on Windows and UEFI) keeps a pointer, System V two integers and two
+        // pointers. On AArch64, va_start keeps a pointer in a function of the Win64 convention,
+        // and both intrinsics on Darwin and Windows; AAPCS has three pointers and two integers.
+        // On z/OS, clang 20 declares the 32 bytes of SystemZ, but the backend's va_start and
+        // va_copy (XPLINK) write one pointer at their start, and leave the other fields, which
+        // clang 20's va_arg reads, as they are; LLVM's main branch, after 21, declares a pointer
+        // there. Every other va_list is a pointer, and every va_list holds one at least: where
+        // the target is not known, the write stays within the va_list and never reaches the
+        // fields around it.
+        static llvm::SmallVector<VaListField, 2> vaListFields(const llvm::Function& F,
+                                                              llvm::Intrinsic::ID intrinsic,
+                                                              const llvm::DataLayout& DL)
+        {
+            const llvm::Triple triple(F.getParent()->getTargetTriple());
+            const llvm::CallingConv::ID convention = F.getCallingConv();
+            const std::uint64_t pointer = DL.getPointerSize();
+            constexpr std::uint64_t integer = 4;
+            switch (triple.getArch())
+            {
+            case llvm::Triple::x86_64:
+                if (convention == llvm::CallingConv::Win64 ||
+                    (convention != llvm::CallingConv::X86_64_SysV && triple.isOSWindowsOrUEFI()))
+                {
+                    return {{0, pointer}};
+                }
+                return {{0, 2 * integer + 2 * pointer}};
+            case llvm::Triple::aarch64:
+            case llvm::Triple::aarch64_be:
+            case llvm::Triple::aarch64_32:
+                if ((intrinsic == llvm::Intrinsic::vastart &&
+                     convention == llvm::CallingConv::Win64) ||
+                    triple.isOSDarwin() || triple.isOSWindows())
+                {
+                    return {{0, pointer}};
+                }
+                return {{0, 3 * pointer + 2 * integer}};
+            // Two counts of one byte, then two pointers from the offset of one pointer: the two
+            // reserved bytes between them keep what they hold.
+            case llvm::Triple::ppc:
+            case llvm::Triple::ppcle:
+                if (triple.isOSAIX())
+                    return {{0, pointer}};
+                return {{0, 2}, {pointer, 2 * pointer}};
+            // Two longs and two pointers.
+            case llvm::Triple::systemz:
+                if (triple.isOSzOS() && triple.isOSBinFormatGOFF())
+                    return {{0, pointer}};
+                return {{0, 4 * 8}};
+            case llvm::Triple::hexagon:
+                return {{0, triple.isMusl() ? 3 * pointer : pointer}};
+            // Two pointers and an index.
+            case llvm::Triple::xtensa:
+                return {{0, 3 * integer}};
+            default:
+                return {{0, pointer}};
+            }
+        }
+
+        // va_copy copies the bytes between the fields of the va_list at `source`, the reserved
+        // bytes of 32-bit PowerPC, as they are: those of `destination` hold a value where those
+        // of the source do.
+        static void copyVaListGaps(const llvm::Value* destination, const llvm::Value* source,
+                                   llvm::ArrayRef<VaListField> fields,
+                                   const TrackedObjectContext& tracked, const llvm::DataLayout& DL,
+                                   InitRangeState& initialized, llvm::BitVector* writeSeen,
+                                   FunctionSummary* currentSummary)
+        {
+            MemoryAccess from;
+            if (fields.size() < 2 ||
+                !resolveAccessFromPointer(source, fields.back().offset + fields.back().size,
+                                          tracked, DL, from))
+            {
+                return;
+            }
+            const TrackedMemoryObject& obj = tracked.objects[from.objectIdx];
+            for (std::size_t i = 1; i < fields.size(); ++i)
+            {
+                const std::uint64_t gapBegin = fields[i - 1].offset + fields[i - 1].size;
+                const std::uint64_t gapEnd = fields[i].offset;
+                if (gapBegin < gapEnd && isRangeCoveredRespectingNonPaddingLayout(
+                                             obj, initialized[from.objectIdx],
+                                             from.begin + gapBegin, from.begin + gapEnd))
+                {
+                    markKnownWriteOnPointerOperand(destination, tracked, DL, initialized, writeSeen,
+                                                   currentSummary, gapEnd - gapBegin, gapBegin);
+                }
+            }
+        }
+
         static void
         transferInstruction(const llvm::Instruction& I, const TrackedObjectContext& tracked,
                             const llvm::DataLayout& DL, const FunctionSummaryMap& summaries,
@@ -3153,6 +3254,28 @@ namespace ctrace::stack::analysis
                     getParamEffect(*currentSummary, *obj.param).hasUnknownWrite = true;
                 }
                 return;
+            }
+
+            // va_start and va_copy fill the fields of the va_list they are given.
+            if (const auto* II = llvm::dyn_cast<llvm::IntrinsicInst>(&I))
+            {
+                const llvm::Intrinsic::ID id = II->getIntrinsicID();
+                if (id == llvm::Intrinsic::vastart || id == llvm::Intrinsic::vacopy)
+                {
+                    const auto fields = vaListFields(*I.getFunction(), id, DL);
+                    const llvm::Value* list = II->getArgOperand(0);
+                    if (id == llvm::Intrinsic::vacopy)
+                    {
+                        copyVaListGaps(list, II->getArgOperand(1), fields, tracked, DL, initialized,
+                                       writeSeen, currentSummary);
+                    }
+                    for (const VaListField& field : fields)
+                    {
+                        markKnownWriteOnPointerOperand(list, tracked, DL, initialized, writeSeen,
+                                                       currentSummary, field.size, field.offset);
+                    }
+                    return;
+                }
             }
 
             auto* MI = llvm::dyn_cast<llvm::MemIntrinsic>(&I);
