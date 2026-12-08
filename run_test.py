@@ -3006,6 +3006,51 @@ def check_uninitialized_cross_tu_no_effect() -> bool:
     return ok
 
 
+def check_uninitialized_va_list_on_targets() -> bool:
+    """
+    va_start and va_copy initialize the va_list they are given, whose size depends on the target
+    and on the calling convention of the function: one pointer, an array of one structure of 24
+    bytes, or a structure of 32 bytes. For each, no function that starts its va_list before
+    reading it is reported, and these stay reported: a va_arg or a va_copy that reads a va_list
+    before its va_start, the field that follows a va_list in a structure, and a va_list that
+    nothing starts. That last one is a read where the va_list is loaded or copied for the call,
+    and a variable never initialized where the call is given its address.
+    """
+    title = "va_start and va_copy on the va_list of three targets"
+    kept = [
+        "copies_before_start",
+        "reads_before_start",
+        "reads_past_inner_list",
+        "reads_past_leading_list",
+    ]
+    never_started = ["logs_without_start"]
+    reads = _check_cross_tu_rule(
+        f"{title}, reads",
+        "uninitialized-variable",
+        "uninitialized-local-va-list-",
+        "UninitializedLocalRead",
+        [
+            ("arm64 macOS", ["on-arm64-darwin.ll"], sorted(kept + never_started)),
+            ("x86_64 Linux", ["on-x86_64-linux.ll"], kept),
+            ("aarch64 Linux", ["on-aarch64-linux.ll"], sorted(kept + never_started)),
+        ],
+        [],
+    )
+    never_initialized = _check_cross_tu_rule(
+        f"{title}, variables never initialized",
+        "uninitialized-variable",
+        "uninitialized-local-va-list-",
+        "UninitializedLocalVariable",
+        [
+            ("arm64 macOS", ["on-arm64-darwin.ll"], []),
+            ("x86_64 Linux", ["on-x86_64-linux.ll"], never_started),
+            ("aarch64 Linux", ["on-aarch64-linux.ll"], []),
+        ],
+        [],
+    )
+    return reads and never_initialized
+
+
 def check_const_param_cross_tu() -> bool:
     """
     #157: a pointer passed only to a function defined in another file, whose parameter points to
@@ -6395,6 +6440,7 @@ def main() -> int:
         check_ownership_wrapper_metadata,
         check_uninitialized_cross_tu,
         check_uninitialized_cross_tu_no_effect,
+        check_uninitialized_va_list_on_targets,
         check_uninitialized_snprintf_cross_tu,
         check_uninitialized_snprintf_sized_cross_tu,
         check_uninitialized_snprintf_promoted_size,
