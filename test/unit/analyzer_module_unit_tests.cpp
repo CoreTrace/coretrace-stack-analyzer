@@ -854,6 +854,54 @@ namespace
         return report.failures == 0;
     }
 
+    /// A function that copies a 32-bit PowerPC va_list through a pointer that its parameter holds
+    /// writes two fields of the pointee: the counts at its start, and the two pointers four bytes
+    /// after it. Its summary keeps where each starts in the pointee, which its callers apply.
+    bool testUninitializedSummaryKeepsPointeeOffsets(TestReport& report)
+    {
+        using namespace ctrace::stack::analysis;
+        llvm::LLVMContext context;
+        llvm::SMDiagnostic error;
+        const std::unique_ptr<llvm::Module> module = llvm::parseAssemblyString(R"IR(
+target datalayout = "E-m:e-p:32:32-Fn32-i64:64-n32"
+target triple = "powerpc-unknown-linux-gnu"
+declare void @llvm.va_copy.p0(ptr, ptr)
+
+define void @copies_into_holder(ptr %into, ptr %from) {
+  %list = load ptr, ptr %into
+  call void @llvm.va_copy.p0(ptr %list, ptr %from)
+  ret void
+}
+)IR",
+                                                                               error, context);
+        if (!module)
+        {
+            report.expect(false, "Pointee offsets: the IR does not parse");
+            return false;
+        }
+        const UninitializedSummaryIndex index = buildUninitializedSummaryIndex(
+            *module, [](const llvm::Function&) { return true; },
+            static_cast<const UninitializedSummaryIndex*>(nullptr));
+        const auto it =
+            index.functions.find(linkerSymbolName(*module->getFunction("copies_into_holder")));
+        const bool hasEffect = it != index.functions.end() && !it->second.paramEffects.empty();
+        report.expect(hasEffect, "Pointee offsets: copies_into_holder writes through its holder");
+        if (!hasEffect)
+            return false;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> writes;
+        bool throughSlotZero = true;
+        for (const UninitializedSummaryPointerSlotWrite& write :
+             it->second.paramEffects[0].pointerSlotWrites)
+        {
+            throughSlotZero = throughSlotZero && write.slotOffset == 0;
+            writes.emplace_back(write.pointeeOffset, write.writeSizeBytes);
+        }
+        std::sort(writes.begin(), writes.end());
+        report.expect(throughSlotZero && writes == decltype(writes){{0, 2}, {4, 8}},
+                      "Pointee offsets: the counts at 0 and the pointers at 4, through slot 0");
+        return report.failures == 0;
+    }
+
     bool testUninitializedSummaryKeysAreLinkerSymbols(const std::filesystem::path& repoRoot,
                                                       TestReport& report)
     {
@@ -4128,6 +4176,7 @@ int main(int argc, char** argv)
     (void)testParameterDebugBinding(repoRoot, report);
     (void)testUninitializedSummaryKeysAreLinkerSymbols(repoRoot, report);
     (void)testUninitializedVaListBytesFollowTarget(report);
+    (void)testUninitializedSummaryKeepsPointeeOffsets(report);
     (void)testUninitializedIncompleteSummaries(repoRoot, report);
     (void)testUninitializedIncompleteSummariesInOneFile(repoRoot, report);
     (void)testCrossTUDriverMarksUnconvergedCycles(report);
