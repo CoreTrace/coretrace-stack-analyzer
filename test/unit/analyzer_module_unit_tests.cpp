@@ -754,6 +754,82 @@ namespace
         return report.failures == 0;
     }
 
+    /// The functions of @ir that the uninitialized-variable analysis reports a read in, or
+    /// nullopt when @ir does not parse.
+    std::optional<std::set<std::string>> uninitializedReadsIn(const std::string& ir)
+    {
+        using namespace ctrace::stack::analysis;
+        llvm::LLVMContext context;
+        llvm::SMDiagnostic error;
+        const std::unique_ptr<llvm::Module> module = llvm::parseAssemblyString(ir, error, context);
+        if (!module)
+            return std::nullopt;
+        std::set<std::string> reported;
+        for (const UninitializedLocalReadIssue& issue : analyzeUninitializedLocalReads(
+                 *module, [](const llvm::Function&) { return true; }, nullptr))
+        {
+            reported.insert(issue.funcName);
+        }
+        return reported;
+    }
+
+    /// llvm.lifetime.start leaves a local with an uninitialized value, llvm.lifetime.end leaves
+    /// it dead, and either, through an address past its first byte, fills the whole object with
+    /// poison: what was written before is no longer read as a value.
+    bool testUninitializedLifetimeMarkersForgetWrites(TestReport& report)
+    {
+        const std::string ir = R"IR(
+declare void @llvm.lifetime.start.p0(i64, ptr)
+declare void @llvm.lifetime.end.p0(i64, ptr)
+
+define i8 @starts_again() {
+  %object = alloca [4 x i8]
+  store i32 0, ptr %object
+  call void @llvm.lifetime.start.p0(i64 4, ptr %object)
+  %value = load i8, ptr %object
+  ret i8 %value
+}
+
+define i8 @ends() {
+  %object = alloca [4 x i8]
+  call void @llvm.lifetime.start.p0(i64 4, ptr %object)
+  store i32 0, ptr %object
+  call void @llvm.lifetime.end.p0(i64 4, ptr %object)
+  %value = load i8, ptr %object
+  ret i8 %value
+}
+
+define i8 @marks_a_later_byte() {
+  %object = alloca [4 x i8]
+  store i32 0, ptr %object
+  %later = getelementptr inbounds i8, ptr %object, i64 2
+  call void @llvm.lifetime.start.p0(i64 1, ptr %later)
+  %value = load i8, ptr %object
+  ret i8 %value
+}
+
+define i8 @keeps_one_lifetime() {
+  %object = alloca [4 x i8]
+  call void @llvm.lifetime.start.p0(i64 4, ptr %object)
+  store i32 0, ptr %object
+  %value = load i8, ptr %object
+  call void @llvm.lifetime.end.p0(i64 4, ptr %object)
+  ret i8 %value
+}
+)IR";
+        const auto reported = uninitializedReadsIn(ir);
+        report.expect(reported.has_value(), "Lifetime markers: the IR parses");
+        report.expect(reported && reported->count("starts_again") == 1,
+                      "Lifetime markers: a lifetime that starts again forgets what was written");
+        report.expect(reported && reported->count("ends") == 1,
+                      "Lifetime markers: a lifetime that ends forgets what was written");
+        report.expect(reported && reported->count("marks_a_later_byte") == 1,
+                      "Lifetime markers: a marker past the first byte forgets the whole object");
+        report.expect(reported && reported->count("keeps_one_lifetime") == 0,
+                      "Lifetime markers: a write and a read in one lifetime are not reported");
+        return report.failures == 0;
+    }
+
     bool testUninitializedSummaryKeysAreLinkerSymbols(const std::filesystem::path& repoRoot,
                                                       TestReport& report)
     {
@@ -4026,6 +4102,7 @@ int main(int argc, char** argv)
     (void)testUninitializedFixpointBudgetIsExplicit(repoRoot, report);
     (void)testLinkerSymbolName(report);
     (void)testParameterDebugBinding(repoRoot, report);
+    (void)testUninitializedLifetimeMarkersForgetWrites(report);
     (void)testUninitializedSummaryKeysAreLinkerSymbols(repoRoot, report);
     (void)testUninitializedIncompleteSummaries(repoRoot, report);
     (void)testUninitializedIncompleteSummariesInOneFile(repoRoot, report);
