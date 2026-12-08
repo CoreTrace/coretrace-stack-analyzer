@@ -3016,7 +3016,8 @@ def check_uninitialized_va_list_on_targets() -> bool:
     nothing starts. That last one is a read where the va_list is loaded or copied for the call,
     and a variable never initialized where the call is given its address. The same holds in IR
     optimized without debug information, where the address of a va_list inside a structure, or
-    inside an element of an array of them, is an offset in bytes.
+    inside an element of an array of them, is an offset in bytes, and for the functions of the
+    Win64 convention on x86_64 Linux, whose va_list is one pointer.
     """
     title = "va_start and va_copy on the va_list of three targets"
     kept = [
@@ -3042,6 +3043,7 @@ def check_uninitialized_va_list_on_targets() -> bool:
                 sorted(past_fields + ["reads_inner_list_before_start"]),
             ),
             ("x86_64 Linux, optimized", ["on-x86_64-linux-optimized.ll"], past_fields),
+            ("x86_64 Linux, ms_abi", ["ms-abi-on-x86_64-linux.ll"], ["reads_past_inner_list"]),
         ],
         [],
     )
@@ -3056,6 +3058,7 @@ def check_uninitialized_va_list_on_targets() -> bool:
             ("aarch64 Linux", ["on-aarch64-linux.ll"], []),
             ("arm64 macOS, optimized", ["on-arm64-darwin-optimized.ll"], []),
             ("x86_64 Linux, optimized", ["on-x86_64-linux-optimized.ll"], []),
+            ("x86_64 Linux, ms_abi", ["ms-abi-on-x86_64-linux.ll"], []),
         ],
         [],
     )
