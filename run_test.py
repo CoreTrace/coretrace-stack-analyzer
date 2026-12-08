@@ -3021,9 +3021,11 @@ def check_uninitialized_va_list_on_targets() -> bool:
     va_list is an array of one structure of 12 bytes whose two reserved bytes va_start leaves as
     they are: a read of them stays reported, after va_start and after a va_copy from a va_list
     where they hold nothing, also one that another function makes through a pointer that a
-    structure holds, and va_copy copies them where they hold a value.
+    structure holds, and va_copy copies them where they hold a value. On z/OS, va_start and
+    va_copy write one pointer at the start of the 32 bytes that clang declares: a read of the
+    other fields stays reported after them, and a read of that pointer does not.
     """
-    title = "va_start and va_copy on the va_list of four targets"
+    title = "va_start and va_copy on the va_list of five targets"
     kept = [
         "copies_before_start",
         "reads_before_start",
@@ -3058,6 +3060,11 @@ def check_uninitialized_va_list_on_targets() -> bool:
                     "reads_reserved_through_holder",
                 ],
             ),
+            (
+                "z/OS, optimized",
+                ["on-zos.ll"],
+                ["reads_fpr", "reads_overflow_area", "reads_save_area", "reads_save_area_of_copy"],
+            ),
         ],
         [],
     )
@@ -3074,6 +3081,7 @@ def check_uninitialized_va_list_on_targets() -> bool:
             ("x86_64 Linux, optimized", ["on-x86_64-linux-optimized.ll"], []),
             ("x86_64 Linux, ms_abi", ["ms-abi-on-x86_64-linux.ll"], []),
             ("32-bit PowerPC Linux, optimized", ["on-powerpc-linux-optimized.ll"], []),
+            ("z/OS, optimized", ["on-zos.ll"], []),
         ],
         [],
     )
