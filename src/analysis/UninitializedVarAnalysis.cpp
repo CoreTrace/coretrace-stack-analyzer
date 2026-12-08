@@ -2397,10 +2397,12 @@ namespace ctrace::stack::analysis
 
                 // A plus or a space puts a sign before every signed number.
                 std::uint64_t sign = 0;
+                bool isAlternate = false;
                 for (; i < format.size() && llvm::StringRef("-+ #0").contains(format[i]); ++i)
                 {
                     if (format[i] == '+' || format[i] == ' ')
                         sign = 1;
+                    isAlternate = isAlternate || format[i] == '#';
                 }
                 std::uint64_t width = 0;
                 std::uint64_t precision = 0;
@@ -2424,10 +2426,15 @@ namespace ctrace::stack::analysis
                     printed = sign + (hasPrecision ? precision : 1);
                     break;
                 case 'u':
-                case 'o':
                 case 'x':
                 case 'X':
                     printed = hasPrecision ? precision : 1;
+                    break;
+                // The alternative form of an octal number raises its precision until its first
+                // digit is a zero: a zero under a precision of zero still prints one digit.
+                case 'o':
+                    printed =
+                        std::max<std::uint64_t>(hasPrecision ? precision : 1, isAlternate ? 1 : 0);
                     break;
                 case 'c':
                     if (isLong)
