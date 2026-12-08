@@ -902,6 +902,211 @@ define void @copies_into_holder(ptr %into, ptr %from) {
         return report.failures == 0;
     }
 
+    /// The functions of @ir that the uninitialized-variable analysis reports a read in, or
+    /// nullopt when @ir does not parse.
+    std::optional<std::set<std::string>> uninitializedReadsIn(const std::string& ir)
+    {
+        using namespace ctrace::stack::analysis;
+        llvm::LLVMContext context;
+        llvm::SMDiagnostic error;
+        const std::unique_ptr<llvm::Module> module = llvm::parseAssemblyString(ir, error, context);
+        if (!module)
+            return std::nullopt;
+        std::set<std::string> reported;
+        for (const UninitializedLocalReadIssue& issue : analyzeUninitializedLocalReads(
+                 *module, [](const llvm::Function&) { return true; }, nullptr))
+        {
+            reported.insert(issue.funcName);
+        }
+        return reported;
+    }
+
+    /// llvm.lifetime.start leaves a local with an uninitialized value, llvm.lifetime.end leaves
+    /// it dead, and either, through an address past its first byte, fills the whole object with
+    /// poison: what was written before is no longer read as a value.
+    bool testUninitializedLifetimeMarkersForgetWrites(TestReport& report)
+    {
+        const std::string ir = R"IR(
+declare void @llvm.lifetime.start.p0(i64, ptr)
+declare void @llvm.lifetime.end.p0(i64, ptr)
+
+define i8 @starts_again() {
+  %object = alloca [4 x i8]
+  store i32 0, ptr %object
+  call void @llvm.lifetime.start.p0(i64 4, ptr %object)
+  %value = load i8, ptr %object
+  ret i8 %value
+}
+
+define i8 @ends() {
+  %object = alloca [4 x i8]
+  call void @llvm.lifetime.start.p0(i64 4, ptr %object)
+  store i32 0, ptr %object
+  call void @llvm.lifetime.end.p0(i64 4, ptr %object)
+  %value = load i8, ptr %object
+  ret i8 %value
+}
+
+define i8 @marks_a_later_byte() {
+  %object = alloca [4 x i8]
+  store i32 0, ptr %object
+  %later = getelementptr inbounds i8, ptr %object, i64 2
+  call void @llvm.lifetime.start.p0(i64 1, ptr %later)
+  %value = load i8, ptr %object
+  ret i8 %value
+}
+
+define i8 @keeps_one_lifetime() {
+  %object = alloca [4 x i8]
+  call void @llvm.lifetime.start.p0(i64 4, ptr %object)
+  store i32 0, ptr %object
+  %value = load i8, ptr %object
+  call void @llvm.lifetime.end.p0(i64 4, ptr %object)
+  ret i8 %value
+}
+)IR";
+        const auto reported = uninitializedReadsIn(ir);
+        report.expect(reported.has_value(), "Lifetime markers: the IR parses");
+        report.expect(reported && reported->count("starts_again") == 1,
+                      "Lifetime markers: a lifetime that starts again forgets what was written");
+        report.expect(reported && reported->count("ends") == 1,
+                      "Lifetime markers: a lifetime that ends forgets what was written");
+        report.expect(reported && reported->count("marks_a_later_byte") == 1,
+                      "Lifetime markers: a marker past the first byte forgets the whole object");
+        report.expect(reported && reported->count("keeps_one_lifetime") == 0,
+                      "Lifetime markers: a write and a read in one lifetime are not reported");
+        return report.failures == 0;
+    }
+
+    /// A check that snprintf succeeded counts what it wrote, "%f" there: three characters and the
+    /// terminator. It holds of the buffer the call wrote, which the branch no longer sees once a
+    /// lifetime of it starts or ends after the call: in the block of the call, in a block between
+    /// the call and the branch, or before the branch of the call's own block. A lifetime that
+    /// starts in each round, before the call, keeps it.
+    bool testUninitializedSnprintfCheckKeepsItsLifetime(TestReport& report)
+    {
+        const std::string ir = R"IR(
+@format = private constant [3 x i8] c"%f\00"
+declare i32 @snprintf(ptr, i64, ptr, ...)
+declare void @llvm.lifetime.start.p0(i64, ptr)
+declare void @llvm.lifetime.end.p0(i64, ptr)
+
+define i8 @restarts_before_check(double %number) {
+entry:
+  %text = alloca [32 x i8]
+  call void @llvm.lifetime.start.p0(i64 32, ptr %text)
+  %call = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %text, i64 32, ptr @format, double %number)
+  call void @llvm.lifetime.end.p0(i64 32, ptr %text)
+  call void @llvm.lifetime.start.p0(i64 32, ptr %text)
+  br label %check
+check:
+  %failed = icmp slt i32 %call, 0
+  br i1 %failed, label %out, label %read
+read:
+  %byte = getelementptr inbounds i8, ptr %text, i64 2
+  %value = load i8, ptr %byte
+  ret i8 %value
+out:
+  ret i8 0
+}
+
+define i8 @ends_before_check(double %number) {
+entry:
+  %text = alloca [32 x i8]
+  call void @llvm.lifetime.start.p0(i64 32, ptr %text)
+  %call = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %text, i64 32, ptr @format, double %number)
+  call void @llvm.lifetime.end.p0(i64 32, ptr %text)
+  %failed = icmp slt i32 %call, 0
+  br i1 %failed, label %out, label %read
+read:
+  %byte = getelementptr inbounds i8, ptr %text, i64 2
+  %value = load i8, ptr %byte
+  ret i8 %value
+out:
+  ret i8 0
+}
+
+define i8 @restarts_in_between_block(double %number) {
+entry:
+  %text = alloca [32 x i8]
+  call void @llvm.lifetime.start.p0(i64 32, ptr %text)
+  %call = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %text, i64 32, ptr @format, double %number)
+  br label %between
+between:
+  call void @llvm.lifetime.end.p0(i64 32, ptr %text)
+  call void @llvm.lifetime.start.p0(i64 32, ptr %text)
+  br label %check
+check:
+  %failed = icmp slt i32 %call, 0
+  br i1 %failed, label %out, label %read
+read:
+  %byte = getelementptr inbounds i8, ptr %text, i64 2
+  %value = load i8, ptr %byte
+  ret i8 %value
+out:
+  ret i8 0
+}
+
+define i8 @checks_each_round(double %number, i32 %rounds) {
+entry:
+  %text = alloca [32 x i8]
+  br label %round
+round:
+  %done = phi i32 [ 0, %entry ], [ %next, %read ]
+  call void @llvm.lifetime.start.p0(i64 32, ptr %text)
+  %call = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %text, i64 32, ptr @format, double %number)
+  br label %check
+check:
+  %failed = icmp slt i32 %call, 0
+  br i1 %failed, label %out, label %read
+read:
+  %byte = getelementptr inbounds i8, ptr %text, i64 2
+  %value = load i8, ptr %byte
+  call void @llvm.lifetime.end.p0(i64 32, ptr %text)
+  %next = add i32 %done, 1
+  %more = icmp slt i32 %next, %rounds
+  br i1 %more, label %round, label %last
+last:
+  ret i8 %value
+out:
+  ret i8 0
+}
+
+define i8 @keeps_one_lifetime(double %number) {
+entry:
+  %text = alloca [32 x i8]
+  call void @llvm.lifetime.start.p0(i64 32, ptr %text)
+  %call = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %text, i64 32, ptr @format, double %number)
+  %failed = icmp slt i32 %call, 0
+  br i1 %failed, label %out, label %read
+read:
+  %byte = getelementptr inbounds i8, ptr %text, i64 2
+  %value = load i8, ptr %byte
+  call void @llvm.lifetime.end.p0(i64 32, ptr %text)
+  ret i8 %value
+out:
+  ret i8 0
+}
+)IR";
+        const auto reported = uninitializedReadsIn(ir);
+        report.expect(reported.has_value(), "Checked snprintf across lifetimes: the IR parses");
+        report.expect(reported && reported->count("restarts_before_check") == 1,
+                      "Checked snprintf across lifetimes: a lifetime that starts again after the "
+                      "call, in its block, leaves the buffer unproven");
+        report.expect(reported && reported->count("ends_before_check") == 1,
+                      "Checked snprintf across lifetimes: a lifetime that ends before the branch "
+                      "leaves the buffer unproven");
+        report.expect(reported && reported->count("restarts_in_between_block") == 1,
+                      "Checked snprintf across lifetimes: a lifetime that starts again in a block "
+                      "between the call and the branch leaves the buffer unproven");
+        report.expect(reported && reported->count("checks_each_round") == 0,
+                      "Checked snprintf across lifetimes: a lifetime that starts in each round, "
+                      "before the call, keeps the proof");
+        report.expect(reported && reported->count("keeps_one_lifetime") == 0,
+                      "Checked snprintf across lifetimes: one lifetime keeps the proof");
+        return report.failures == 0;
+    }
+
     bool testUninitializedSummaryKeysAreLinkerSymbols(const std::filesystem::path& repoRoot,
                                                       TestReport& report)
     {
@@ -4174,6 +4379,8 @@ int main(int argc, char** argv)
     (void)testUninitializedFixpointBudgetIsExplicit(repoRoot, report);
     (void)testLinkerSymbolName(report);
     (void)testParameterDebugBinding(repoRoot, report);
+    (void)testUninitializedLifetimeMarkersForgetWrites(report);
+    (void)testUninitializedSnprintfCheckKeepsItsLifetime(report);
     (void)testUninitializedSummaryKeysAreLinkerSymbols(repoRoot, report);
     (void)testUninitializedVaListBytesFollowTarget(report);
     (void)testUninitializedSummaryKeepsPointeeOffsets(report);

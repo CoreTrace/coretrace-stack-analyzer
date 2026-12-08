@@ -9,14 +9,28 @@ Notable changes are grouped by release. See [all releases](https://github.com/Co
   initialized", in the function that makes the call and in the callers of a function that passes
   its parameter to it, in the same file or in another one analyzed with it. With a size that is
   a constant from 1 to `INT_MAX`, the first byte of the destination counts as initialized, and
-  reading it is no longer reported. The other bytes do not, as the formatted text decides how
-  many are written: reading the last one, or sending the whole buffer to `write`, is still
-  reported. A call with a size of zero writes nothing, and the report stays: the size is a
+  reading it is no longer reported. So do the bytes that every call with a literal format
+  writes: its plain characters, the least that each integer prints, a `%c`, a literal given to a
+  `%s`, and the terminator, within the size. A format with a conversion that may make the call
+  fail counts for its first byte only, as a failed call may write nothing else: a wide character
+  or string, a width or a precision taken from an argument, a string that is not a literal, a
+  floating-point number. Where the result of the call was compared and found to be zero or more,
+  the call succeeded: these conversions count too for the least they print, and so do as many
+  characters as the result is known to be, in the buffer that the call wrote. In optimized IR,
+  the buffer of a loop body used again in the next round, before the check or after it, is
+  another one, whose reads stay reported. The other bytes do not count, as the formatted text
+  decides how many are written: reading the last one, or sending the whole buffer to `write`, is
+  still reported. A call with a size of zero writes nothing, and the report stays: the size is a
   constant of zero, or a value that is zero wherever the call runs, whether it is held in a
   local, in a register, in a field or in a global that nothing sets, read once or twice, or
   computed. A function that gives such a call its own size, as it is or lowered, keeps that in
   its summary: the buffer of a caller that gives it zero is reported too, in the same file or in
   another one analyzed with it.
+- The uninitialized-variable analysis forgets what a local held when its lifetime starts again or
+  ends (`llvm.lifetime.start`, `llvm.lifetime.end`), as LLVM defines them. Optimized IR marks them
+  where a local of a loop body is used again in the next round, as one piece of code: reading the
+  new buffer before anything writes it is reported, and so is a read once the lifetime has ended.
+  Both were read as one lifetime.
 - `ConstParameterNotModified` leaves the parameters of a function used as a callback as they
   are (#217). Such a function is called through a pointer to function, whose type sets the types
   of its parameters: the `const` that was suggested for them did not compile. This covers a
