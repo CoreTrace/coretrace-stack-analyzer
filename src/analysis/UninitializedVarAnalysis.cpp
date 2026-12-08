@@ -3457,6 +3457,24 @@ namespace ctrace::stack::analysis
                 return;
             }
 
+            // After llvm.lifetime.start a local holds an uninitialized value, and after
+            // llvm.lifetime.end it is dead; through an address past its first byte, either fills
+            // the whole object with poison (LangRef). What was written before is gone. Optimized
+            // IR marks them where a local of a loop body is used again in the next round, as one
+            // piece of code.
+            if (const auto* lifetime = llvm::dyn_cast<llvm::LifetimeIntrinsic>(&I))
+            {
+                unsigned objectIdx = 0;
+                std::uint64_t offset = 0;
+                bool hasConstOffset = false;
+                if (resolveTrackedObjectBase(lifetime->getArgOperand(1), tracked, DL, objectIdx,
+                                             offset, hasConstOffset))
+                {
+                    initialized[objectIdx].clear();
+                }
+                return;
+            }
+
             auto* MI = llvm::dyn_cast<llvm::MemIntrinsic>(&I);
             if (MI)
             {
