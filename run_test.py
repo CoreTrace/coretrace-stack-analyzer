@@ -3080,6 +3080,36 @@ def check_uninitialized_va_list_on_targets() -> bool:
     return reads and never_initialized
 
 
+def check_uninitialized_va_list_cross_tu() -> bool:
+    """
+    A function that copies a va_list into the one of its caller writes it, for its callers in
+    another file too, whatever the sort order: the va_arg that reads it is not reported. One that
+    writes nothing leaves it as it was: with its file, that va_arg is reported. The caller's
+    file alone presumes that both write, and reports nothing.
+    """
+    title = "uninitialized summaries of functions that copy a va_list, across files"
+    reads = _check_cross_tu_rule(
+        f"{title}, reads",
+        "uninitialized-variable",
+        "cross-tu-uninitialized-va-list-",
+        "UninitializedLocalRead",
+        [
+            ("use alone", ["use.c"], []),
+            ("def and use", ["def.c", "use.c"], ["first_of_nothing_cross_tu"]),
+        ],
+        [("use sorted first", ["use.c", "def.c"], ["first_of_nothing_cross_tu"])],
+    )
+    never_initialized = _check_cross_tu_rule(
+        f"{title}, variables never initialized",
+        "uninitialized-variable",
+        "cross-tu-uninitialized-va-list-",
+        "UninitializedLocalVariable",
+        [("use alone", ["use.c"], []), ("def and use", ["def.c", "use.c"], [])],
+        [("use sorted first", ["use.c", "def.c"], [])],
+    )
+    return reads and never_initialized
+
+
 def check_const_param_cross_tu() -> bool:
     """
     #157: a pointer passed only to a function defined in another file, whose parameter points to
@@ -6470,6 +6500,7 @@ def main() -> int:
         check_uninitialized_cross_tu,
         check_uninitialized_cross_tu_no_effect,
         check_uninitialized_va_list_on_targets,
+        check_uninitialized_va_list_cross_tu,
         check_uninitialized_snprintf_cross_tu,
         check_uninitialized_snprintf_sized_cross_tu,
         check_uninitialized_snprintf_promoted_size,
