@@ -22,8 +22,10 @@
 #include <llvm/ADT/BitVector.h>
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/DenseSet.h>
+#include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/ADT/StringRef.h>
+#include <llvm/Analysis/CFG.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/BinaryFormat/Dwarf.h>
 #include <llvm/IR/Argument.h>
@@ -33,6 +35,7 @@
 #include <llvm/IR/DebugInfo.h>
 #include <llvm/IR/DebugInfoMetadata.h>
 #include <llvm/IR/Function.h>
+#include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Module.h>
@@ -2627,11 +2630,76 @@ namespace ctrace::stack::analysis
             return call;
         }
 
+        // Whether a lifetime of the local that @call writes may start or end after @call and
+        // before @branch, on a path that does not run @call again: @branch then sees a buffer
+        // that holds nothing of what @call wrote.
+        static bool lifetimeMayChangeBetween(const llvm::CallBase& call,
+                                             const llvm::Instruction& branch,
+                                             const TrackedObjectContext& tracked,
+                                             const llvm::DataLayout& DL)
+        {
+            unsigned written = 0;
+            std::uint64_t offset = 0;
+            bool hasConstOffset = false;
+            if (!resolveTrackedObjectBase(call.getArgOperand(0), tracked, DL, written, offset,
+                                          hasConstOffset))
+            {
+                return false;
+            }
+
+            auto* callBlock = const_cast<llvm::BasicBlock*>(call.getParent());
+            const llvm::BasicBlock* branchBlock = branch.getParent();
+            const llvm::SmallPtrSet<llvm::BasicBlock*, 1> callAgain{callBlock};
+            for (const llvm::Instruction& I : llvm::instructions(*call.getFunction()))
+            {
+                const auto* marker = llvm::dyn_cast<llvm::LifetimeIntrinsic>(&I);
+                unsigned marked = 0;
+                if (!marker ||
+                    !resolveTrackedObjectBase(marker->getArgOperand(1), tracked, DL, marked, offset,
+                                              hasConstOffset) ||
+                    marked != written)
+                {
+                    continue;
+                }
+
+                // The branch follows the call in its block: only a marker between them counts,
+                // as any other path to the branch runs the call again.
+                const llvm::BasicBlock* markerBlock = marker->getParent();
+                if (branchBlock == callBlock)
+                {
+                    if (markerBlock == callBlock && call.comesBefore(marker) &&
+                        marker->comesBefore(&branch))
+                    {
+                        return true;
+                    }
+                    continue;
+                }
+                if (markerBlock == callBlock)
+                {
+                    llvm::SmallVector<llvm::BasicBlock*, 4> next(llvm::successors(callBlock));
+                    if (call.comesBefore(marker) &&
+                        llvm::isPotentiallyReachableFromMany(next, branchBlock, &callAgain))
+                    {
+                        return true;
+                    }
+                    continue;
+                }
+                if (llvm::isPotentiallyReachable(&call, marker) &&
+                    llvm::isPotentiallyReachable(markerBlock, branchBlock, &callAgain))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         // A branch on the result of snprintf proves, on the edge where that result is zero or
         // more, that the call succeeded: it wrote what its format prints at least when no
         // conversion fails, and as many characters as the result is known to be at least, with
-        // the terminator and within the size. An unsigned comparison proves it where the result
-        // is below a value that is not negative, as a negative result is above all of these.
+        // the terminator and within the size. That holds of the buffer the call wrote, which
+        // the branch still sees unless a lifetime of it starts or ends in between. An unsigned
+        // comparison proves it where the result is below a value that is not negative, as a
+        // negative result is above all of these.
         static bool refineStateOnEdge(const llvm::BasicBlock& pred, const llvm::BasicBlock& succ,
                                       const TrackedObjectContext& tracked,
                                       const llvm::DataLayout& DL, const InitRangeState& state,
@@ -2690,7 +2758,8 @@ namespace ctrace::stack::analysis
                 return false;
             const auto* sizeConst = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(1));
             if (!sizeConst || sizeConst->isZero() ||
-                sizeConst->getValue().ugt(greatestBoundedFormatSize))
+                sizeConst->getValue().ugt(greatestBoundedFormatSize) ||
+                lifetimeMayChangeBetween(*call, *branch, tracked, DL))
             {
                 return false;
             }
