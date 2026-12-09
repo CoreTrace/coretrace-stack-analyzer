@@ -158,10 +158,39 @@ namespace ctrace::stack::analysis
             return std::string("<anonymous type>");
         }
 
+        // A va_list is a type of its own, whatever the target makes of it: clang declares it as
+        // the typedef __builtin_va_list, of a pointer or of a structure, or of an array of one
+        // __va_list_tag, which a parameter turns into a pointer to it. No const form of it stays a
+        // va_list, and va_copy refuses a pointer to const. A type of the program that is only
+        // named va_list, such as a C++ alias in a namespace, is not one.
+        static bool isVaList(const llvm::DIType* type)
+        {
+            using namespace llvm;
+            for (const DIType* cur = stripQualifiers(type).type; cur;)
+            {
+                const auto* DT = dyn_cast<DIDerivedType>(cur);
+                if (!DT)
+                    return false;
+                if (DT->getTag() == dwarf::DW_TAG_typedef)
+                {
+                    if (DT->getName() == "__builtin_va_list")
+                        return true;
+                    cur = DT->getBaseType();
+                    continue;
+                }
+                if (DT->getTag() != dwarf::DW_TAG_pointer_type)
+                    return false;
+                const auto* pointee =
+                    dyn_cast_or_null<DICompositeType>(stripTypedefs(DT->getBaseType()));
+                return pointee && pointee->getName() == "__va_list_tag";
+            }
+            return false;
+        }
+
         static bool buildParamTypeInfo(const llvm::DIType* type, ParamTypeInfo& info)
         {
             using namespace llvm;
-            if (!type)
+            if (!type || isVaList(type))
                 return false;
 
             info.originalType = type;
