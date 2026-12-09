@@ -320,6 +320,38 @@ namespace ctrace::stack::analysis
         using ExternalSummaryMapByName = std::unordered_map<std::string, FunctionSummary>;
         using CalleeSymbolNameMap = llvm::DenseMap<const llvm::Function*, std::string>;
 
+        // The summaries that the calls of the analyzed function are given: those of the functions
+        // of its module, then those imported by symbol name.
+        struct CalleeSummaries
+        {
+            const FunctionSummaryMap* inModule = nullptr;
+            const ExternalSummaryMapByName* imported = nullptr;
+            const CalleeSymbolNameMap* symbolNames = nullptr;
+        };
+
+        static const FunctionSummary* findCalleeSummary(const llvm::Function& callee,
+                                                        const CalleeSummaries& callees)
+        {
+            if (callees.inModule)
+            {
+                const auto it = callees.inModule->find(&callee);
+                if (it != callees.inModule->end())
+                    return &it->second;
+            }
+            if (!callees.imported)
+                return nullptr;
+            const std::string* symbolName = nullptr;
+            if (callees.symbolNames)
+            {
+                const auto itName = callees.symbolNames->find(&callee);
+                if (itName != callees.symbolNames->end())
+                    symbolName = &itName->second;
+            }
+            const auto it = symbolName ? callees.imported->find(*symbolName)
+                                       : callees.imported->find(linkerSymbolName(callee));
+            return it != callees.imported->end() ? &it->second : nullptr;
+        }
+
         static constexpr std::uint64_t kUnknownObjectFullRange =
             std::numeric_limits<std::uint64_t>::max() / 4;
 
@@ -4233,30 +4265,10 @@ namespace ctrace::stack::analysis
                 return;
 
             const llvm::Function* callee = directCallee(*CB);
-            const FunctionSummary* calleeSummary = nullptr;
-            if (callee)
-            {
-                auto itSummary = summaries.find(callee);
-                if (itSummary != summaries.end())
-                {
-                    calleeSummary = &itSummary->second;
-                }
-                else if (externalSummariesByName)
-                {
-                    const std::string* symbolName = nullptr;
-                    if (calleeSymbolNames)
-                    {
-                        auto itName = calleeSymbolNames->find(callee);
-                        if (itName != calleeSymbolNames->end())
-                            symbolName = &itName->second;
-                    }
-                    auto itExternal =
-                        symbolName ? externalSummariesByName->find(*symbolName)
-                                   : externalSummariesByName->find(linkerSymbolName(*callee));
-                    if (itExternal != externalSummariesByName->end())
-                        calleeSummary = &itExternal->second;
-                }
-            }
+            const FunctionSummary* calleeSummary =
+                callee ? findCalleeSummary(*callee,
+                                           {&summaries, externalSummariesByName, calleeSymbolNames})
+                       : nullptr;
             bool asDeclaration = callee && callee->isDeclaration();
             if (calleeSummary && !calleeSummary->complete)
             {
