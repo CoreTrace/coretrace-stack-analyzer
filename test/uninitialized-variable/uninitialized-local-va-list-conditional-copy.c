@@ -4,7 +4,8 @@
 // Read by check_uninitialized_va_list_conditional_copy in run_test.py: a va_copy that a path
 // to the return skips leaves the caller's va_list without a value there, and the va_arg that
 // reads it is reported; one made on every path to the return, also one on each branch of a test,
-// initializes it.
+// initializes it. A copy through the pointer that a structure holds goes to the va_list that it
+// designates when the copy is made, after the function stored another one there too.
 
 struct holder
 {
@@ -69,6 +70,12 @@ void both_copies_into(va_list* into, va_list first, va_list second, int select)
         va_copy(*into, first);
     else
         va_copy(*into, second);
+}
+
+void copies_into_new_target(struct holder* holder, va_list* fresh, va_list from)
+{
+    holder->target = fresh;
+    va_copy(*holder->target, from);
 }
 
 int reads_maybe_held(int copy, ...)
@@ -194,6 +201,36 @@ int reads_both_into(int select, ...)
     int value = va_arg(destination, int);
     va_end(destination);
     va_end(again);
+    va_end(arguments);
+    return value;
+}
+
+int reads_old_target(int copy, ...)
+{
+    va_list arguments;
+    va_list untouched;
+    va_list fresh;
+    struct holder holder = {&untouched};
+    va_start(arguments, copy);
+    copies_into_new_target(&holder, &fresh, arguments);
+    int value = va_arg(untouched, int);
+    va_end(fresh);
+    va_end(arguments);
+    return value;
+}
+
+int reads_new_target(int copy, ...)
+{
+    va_list arguments;
+    va_list untouched;
+    va_list fresh;
+    struct holder holder = {&untouched};
+    va_start(arguments, copy);
+    va_copy(untouched, arguments);
+    copies_into_new_target(&holder, &fresh, arguments);
+    int value = va_arg(fresh, int);
+    va_end(fresh);
+    va_end(untouched);
     va_end(arguments);
     return value;
 }

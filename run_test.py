@@ -3145,12 +3145,14 @@ def check_uninitialized_va_list_holder_cross_tu() -> bool:
     return reads and never_initialized
 
 
-# The callers that read their va_list after a copy that a path to the return skips.
+# The callers that read a va_list that a copy may not have written: one that a path to the return
+# skips, or one that the function made through another pointer than the one the caller gave.
 _VA_LIST_MAYBE_COPIED = [
     "reads_maybe_held",
     "reads_maybe_held_through_call",
     "reads_maybe_into",
     "reads_maybe_through_call",
+    "reads_old_target",
 ]
 
 
@@ -3160,7 +3162,9 @@ def check_uninitialized_va_list_conditional_copy() -> bool:
     that path, whether the function copies through a pointer that a structure holds, directly,
     or through a call it makes on one path only: the va_arg that reads it is reported. A copy
     made on every path to the return, in one block or on each branch of a test, initializes it,
-    and nothing is reported.
+    and nothing is reported. A copy through the pointer that a structure holds goes to the va_list
+    that it designates when the copy is made: after the function stored another one there, the
+    va_list that the caller gave stays without a value, and the other one has one.
     """
     title = "a va_list that a function copies on one path or on every path to its return"
     reads = _check_cross_tu_rule(

@@ -4,7 +4,7 @@
 // The functions that copy a va_list into the one of their caller, for
 // cross-tu-uninitialized-va-list-conditional-use.c: on one path, on every path to the return,
 // or on each branch of a test, directly, through a pointer that a structure holds, or through
-// a call.
+// a call, and through a pointer that the function stores in the structure first.
 
 struct holder
 {
@@ -69,4 +69,10 @@ void both_copies_into(va_list* into, va_list first, va_list second, int select)
         va_copy(*into, first);
     else
         va_copy(*into, second);
+}
+
+void copies_into_new_target(struct holder* holder, va_list* fresh, va_list from)
+{
+    holder->target = fresh;
+    va_copy(*holder->target, from);
 }

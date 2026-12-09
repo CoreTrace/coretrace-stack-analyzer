@@ -4,7 +4,8 @@
 // Read by check_uninitialized_va_list_conditional_copy_cross_tu in run_test.py, with
 // cross-tu-uninitialized-va-list-conditional-def.c: the va_arg after a copy that a path skips
 // is reported, and the one after a copy made on every path, also on each branch of a test, is
-// not.
+// not. A copy through a pointer that the function stores in the structure first goes to that
+// va_list, not to the one that the structure held.
 
 struct holder
 {
@@ -21,6 +22,7 @@ void maybe_calls_held_copier(struct holder* holder, va_list from, int copy);
 void always_calls_held_copier(struct holder* holder, va_list from);
 void both_copies_held(struct holder* holder, va_list first, va_list second, int select);
 void both_copies_into(va_list* into, va_list first, va_list second, int select);
+void copies_into_new_target(struct holder* holder, va_list* fresh, va_list from);
 
 int reads_maybe_held(int copy, ...)
 {
@@ -145,6 +147,36 @@ int reads_both_into(int select, ...)
     int value = va_arg(destination, int);
     va_end(destination);
     va_end(again);
+    va_end(arguments);
+    return value;
+}
+
+int reads_old_target(int copy, ...)
+{
+    va_list arguments;
+    va_list untouched;
+    va_list fresh;
+    struct holder holder = {&untouched};
+    va_start(arguments, copy);
+    copies_into_new_target(&holder, &fresh, arguments);
+    int value = va_arg(untouched, int);
+    va_end(fresh);
+    va_end(arguments);
+    return value;
+}
+
+int reads_new_target(int copy, ...)
+{
+    va_list arguments;
+    va_list untouched;
+    va_list fresh;
+    struct holder holder = {&untouched};
+    va_start(arguments, copy);
+    va_copy(untouched, arguments);
+    copies_into_new_target(&holder, &fresh, arguments);
+    int value = va_arg(fresh, int);
+    va_end(fresh);
+    va_end(untouched);
     va_end(arguments);
     return value;
 }
