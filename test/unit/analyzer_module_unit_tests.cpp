@@ -1107,6 +1107,295 @@ out:
         return report.failures == 0;
     }
 
+    /// A va_copy into the va_list of a caller, directly, through a pointer that a parameter
+    /// holds, or through a call, also one given the caller's own va_list inside a structure,
+    /// counts for the caller only when every path to the return makes it, in one block or in a
+    /// block of each branch. After a copy that a path skips, the read of that va_list is
+    /// reported; after copies on both branches, it is not. So in the module of the copy and in
+    /// another one given its summaries, also through a function of that other module that calls
+    /// an imported copy on one path only.
+    bool testUninitializedVaListCopyCountsWhenMadeBeforeEveryReturn(TestReport& report)
+    {
+        using namespace ctrace::stack::analysis;
+        const std::string header = "target datalayout = \"e-m:o-i64:64-i128:128-n32:64-S128\"\n"
+                                   "target triple = \"arm64-apple-macosx15.0.0\"\n";
+        const std::string copiers = R"IR(
+declare void @llvm.va_copy.p0(ptr, ptr)
+
+define void @maybe_copies_held(ptr %holder, ptr %from, i1 %copy) {
+entry:
+  br i1 %copy, label %then, label %done
+then:
+  %target = load ptr, ptr %holder
+  call void @llvm.va_copy.p0(ptr %target, ptr %from)
+  br label %done
+done:
+  ret void
+}
+
+define void @always_copies_held(ptr %holder, ptr %from, i1 %copy) {
+  %target = load ptr, ptr %holder
+  call void @llvm.va_copy.p0(ptr %target, ptr %from)
+  ret void
+}
+
+define void @maybe_copies_into(ptr %into, ptr %from, i1 %copy) {
+entry:
+  br i1 %copy, label %then, label %done
+then:
+  call void @llvm.va_copy.p0(ptr %into, ptr %from)
+  br label %done
+done:
+  ret void
+}
+
+define void @always_copies_into(ptr %into, ptr %from, i1 %copy) {
+  call void @llvm.va_copy.p0(ptr %into, ptr %from)
+  ret void
+}
+
+define void @maybe_calls_copier(ptr %into, ptr %from, i1 %copy) {
+entry:
+  br i1 %copy, label %then, label %done
+then:
+  call void @always_copies_into(ptr %into, ptr %from, i1 %copy)
+  br label %done
+done:
+  ret void
+}
+
+define void @always_calls_copier(ptr %into, ptr %from, i1 %copy) {
+  call void @always_copies_into(ptr %into, ptr %from, i1 %copy)
+  ret void
+}
+
+define void @maybe_calls_held_copier(ptr %holder, ptr %from, i1 %copy) {
+entry:
+  br i1 %copy, label %then, label %done
+then:
+  call void @always_copies_held(ptr %holder, ptr %from, i1 %copy)
+  br label %done
+done:
+  ret void
+}
+
+define void @always_calls_held_copier(ptr %holder, ptr %from, i1 %copy) {
+  call void @always_copies_held(ptr %holder, ptr %from, i1 %copy)
+  ret void
+}
+
+define void @maybe_copies_param_through_holder(ptr %into, ptr %from, i1 %copy) {
+entry:
+  %holder = alloca ptr
+  store ptr %into, ptr %holder
+  br i1 %copy, label %then, label %done
+then:
+  call void @always_copies_held(ptr %holder, ptr %from, i1 %copy)
+  br label %done
+done:
+  ret void
+}
+
+define void @always_copies_param_through_holder(ptr %into, ptr %from, i1 %copy) {
+  %holder = alloca ptr
+  store ptr %into, ptr %holder
+  call void @always_copies_held(ptr %holder, ptr %from, i1 %copy)
+  ret void
+}
+
+define void @both_copy_held(ptr %holder, ptr %from, i1 %copy) {
+entry:
+  br i1 %copy, label %one, label %other
+one:
+  %target.one = load ptr, ptr %holder
+  call void @llvm.va_copy.p0(ptr %target.one, ptr %from)
+  br label %done
+other:
+  %target.other = load ptr, ptr %holder
+  call void @llvm.va_copy.p0(ptr %target.other, ptr %from)
+  br label %done
+done:
+  ret void
+}
+
+define void @both_copy_into(ptr %into, ptr %from, i1 %copy) {
+entry:
+  br i1 %copy, label %one, label %other
+one:
+  call void @llvm.va_copy.p0(ptr %into, ptr %from)
+  br label %done
+other:
+  call void @llvm.va_copy.p0(ptr %into, ptr %from)
+  br label %done
+done:
+  ret void
+}
+
+define void @both_call_copier(ptr %into, ptr %from, i1 %copy) {
+entry:
+  br i1 %copy, label %one, label %other
+one:
+  call void @always_copies_into(ptr %into, ptr %from, i1 %copy)
+  br label %done
+other:
+  call void @always_copies_into(ptr %into, ptr %from, i1 %copy)
+  br label %done
+done:
+  ret void
+}
+
+define void @both_call_held_copier(ptr %holder, ptr %from, i1 %copy) {
+entry:
+  br i1 %copy, label %one, label %other
+one:
+  call void @always_copies_held(ptr %holder, ptr %from, i1 %copy)
+  br label %done
+other:
+  call void @always_copies_held(ptr %holder, ptr %from, i1 %copy)
+  br label %done
+done:
+  ret void
+}
+
+define void @mixed_copy_into(ptr %into, ptr %from, i1 %copy) {
+entry:
+  br i1 %copy, label %one, label %other
+one:
+  call void @llvm.va_copy.p0(ptr %into, ptr %from)
+  br label %done
+other:
+  call void @always_copies_into(ptr %into, ptr %from, i1 %copy)
+  br label %done
+done:
+  ret void
+}
+)IR";
+        const auto heldReader = [](const std::string& reader, const std::string& copier)
+        {
+            return "define ptr @" + reader +
+                   "(ptr %from, i1 %copy) {\n"
+                   "  %destination = alloca ptr\n  %holder = alloca ptr\n"
+                   "  store ptr %destination, ptr %holder\n  call void @" +
+                   copier +
+                   "(ptr %holder, ptr %from, i1 %copy)\n"
+                   "  %value = load ptr, ptr %destination\n  ret ptr %value\n}\n";
+        };
+        const auto directReader = [](const std::string& reader, const std::string& copier)
+        {
+            return "define ptr @" + reader +
+                   "(ptr %from, i1 %copy) {\n  %destination = alloca ptr\n  call void @" + copier +
+                   "(ptr %destination, ptr %from, i1 %copy)\n"
+                   "  %value = load ptr, ptr %destination\n  ret ptr %value\n}\n";
+        };
+        const std::string readers =
+            heldReader("reads_maybe_held", "maybe_copies_held") +
+            heldReader("reads_always_held", "always_copies_held") +
+            directReader("reads_maybe_into", "maybe_copies_into") +
+            directReader("reads_always_into", "always_copies_into") +
+            directReader("reads_maybe_through_call", "maybe_calls_copier") +
+            directReader("reads_always_through_call", "always_calls_copier") +
+            heldReader("reads_maybe_held_through_call", "maybe_calls_held_copier") +
+            heldReader("reads_always_held_through_call", "always_calls_held_copier") +
+            directReader("reads_maybe_param_through_holder", "maybe_copies_param_through_holder") +
+            directReader("reads_always_param_through_holder",
+                         "always_copies_param_through_holder") +
+            heldReader("reads_both_held", "both_copy_held") +
+            directReader("reads_both_into", "both_copy_into") +
+            directReader("reads_both_through_call", "both_call_copier") +
+            heldReader("reads_both_held_through_call", "both_call_held_copier") +
+            directReader("reads_mixed_into", "mixed_copy_into");
+        const std::string declarations =
+            "declare void @maybe_copies_held(ptr, ptr, i1)\n"
+            "declare void @always_copies_held(ptr, ptr, i1)\n"
+            "declare void @maybe_copies_into(ptr, ptr, i1)\n"
+            "declare void @always_copies_into(ptr, ptr, i1)\n"
+            "declare void @maybe_calls_copier(ptr, ptr, i1)\n"
+            "declare void @always_calls_copier(ptr, ptr, i1)\n"
+            "declare void @maybe_calls_held_copier(ptr, ptr, i1)\n"
+            "declare void @always_calls_held_copier(ptr, ptr, i1)\n"
+            "declare void @maybe_copies_param_through_holder(ptr, ptr, i1)\n"
+            "declare void @always_copies_param_through_holder(ptr, ptr, i1)\n"
+            "declare void @both_copy_held(ptr, ptr, i1)\n"
+            "declare void @both_copy_into(ptr, ptr, i1)\n"
+            "declare void @both_call_copier(ptr, ptr, i1)\n"
+            "declare void @both_call_held_copier(ptr, ptr, i1)\n"
+            "declare void @mixed_copy_into(ptr, ptr, i1)\n";
+        const std::set<std::string> expected{"reads_maybe_held", "reads_maybe_held_through_call",
+                                             "reads_maybe_into", "reads_maybe_through_call",
+                                             "reads_maybe_param_through_holder"};
+
+        const auto sameModule = uninitializedReadsIn(header + copiers + readers);
+        report.expect(sameModule && *sameModule == expected,
+                      "Conditional va_copy: in one module, only the reads after a copy that a "
+                      "path skips are reported");
+
+        llvm::LLVMContext context;
+        llvm::SMDiagnostic error;
+        const std::unique_ptr<llvm::Module> definitions =
+            llvm::parseAssemblyString(header + copiers, error, context);
+        // Functions of the module of the readers that call an imported copy on one path only,
+        // or on every path to their return.
+        const std::string localCallers = R"IR(
+define void @maybe_calls_imported_copier(ptr %into, ptr %from, i1 %copy) {
+entry:
+  br i1 %copy, label %then, label %done
+then:
+  call void @always_copies_into(ptr %into, ptr %from, i1 %copy)
+  br label %done
+done:
+  ret void
+}
+
+define void @always_calls_imported_copier(ptr %into, ptr %from, i1 %copy) {
+  call void @always_copies_into(ptr %into, ptr %from, i1 %copy)
+  ret void
+}
+
+define void @maybe_calls_imported_held_copier(ptr %holder, ptr %from, i1 %copy) {
+entry:
+  br i1 %copy, label %then, label %done
+then:
+  call void @always_copies_held(ptr %holder, ptr %from, i1 %copy)
+  br label %done
+done:
+  ret void
+}
+
+define void @always_calls_imported_held_copier(ptr %holder, ptr %from, i1 %copy) {
+  call void @always_copies_held(ptr %holder, ptr %from, i1 %copy)
+  ret void
+}
+)IR";
+        const std::string localReaders =
+            directReader("reads_maybe_through_local_call", "maybe_calls_imported_copier") +
+            directReader("reads_always_through_local_call", "always_calls_imported_copier") +
+            heldReader("reads_maybe_held_through_local_call", "maybe_calls_imported_held_copier") +
+            heldReader("reads_always_held_through_local_call", "always_calls_imported_held_copier");
+        const std::unique_ptr<llvm::Module> uses = llvm::parseAssemblyString(
+            header + declarations + readers + localCallers + localReaders, error, context);
+        if (!definitions || !uses)
+        {
+            report.expect(false, "Conditional va_copy: the IR of the two modules does not parse");
+            return false;
+        }
+        const auto analyzeAll = [](const llvm::Function&) { return true; };
+        const UninitializedSummaryIndex index = buildUninitializedSummaryIndex(
+            *definitions, analyzeAll, static_cast<const UninitializedSummaryIndex*>(nullptr));
+        std::set<std::string> acrossModules;
+        for (const UninitializedLocalReadIssue& issue :
+             analyzeUninitializedLocalReads(*uses, analyzeAll, &index))
+        {
+            acrossModules.insert(issue.funcName);
+        }
+        std::set<std::string> expectedAcross = expected;
+        expectedAcross.insert(
+            {"reads_maybe_through_local_call", "reads_maybe_held_through_local_call"});
+        report.expect(acrossModules == expectedAcross,
+                      "Conditional va_copy: across modules, only the reads after a copy that a "
+                      "path skips are reported");
+        return report.failures == 0;
+    }
+
     bool testUninitializedSummaryKeysAreLinkerSymbols(const std::filesystem::path& repoRoot,
                                                       TestReport& report)
     {
@@ -4384,6 +4673,7 @@ int main(int argc, char** argv)
     (void)testUninitializedSummaryKeysAreLinkerSymbols(repoRoot, report);
     (void)testUninitializedVaListBytesFollowTarget(report);
     (void)testUninitializedSummaryKeepsPointeeOffsets(report);
+    (void)testUninitializedVaListCopyCountsWhenMadeBeforeEveryReturn(report);
     (void)testUninitializedIncompleteSummaries(repoRoot, report);
     (void)testUninitializedIncompleteSummariesInOneFile(repoRoot, report);
     (void)testCrossTUDriverMarksUnconvergedCycles(report);
