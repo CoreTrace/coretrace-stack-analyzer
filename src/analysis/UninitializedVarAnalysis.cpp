@@ -184,12 +184,13 @@ namespace ctrace::stack::analysis
         // @block.
         struct PendingVaListWrite
         {
-            unsigned argNo = 0;
-            bool throughSlot = false;
             std::uint64_t slotOffset = 0;
             std::uint64_t begin = 0;
             std::uint64_t size = 0;
             const llvm::BasicBlock* block = nullptr;
+            unsigned argNo = 0;
+            bool throughSlot = false;
+            std::uint8_t reservedPadding[3] = {};
         };
 
         struct CalleeSummaries;
@@ -217,7 +218,7 @@ namespace ctrace::stack::analysis
             if (tracked.vaListWrites)
             {
                 tracked.vaListWrites->push_back(
-                    {param.getArgNo(), throughSlot, slotOffset, begin, size, at.getParent()});
+                    {slotOffset, begin, size, at.getParent(), param.getArgNo(), throughSlot});
             }
         }
 
