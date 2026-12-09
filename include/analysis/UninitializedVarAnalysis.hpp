@@ -46,6 +46,14 @@ namespace ctrace::stack::analysis
         bool vaList = false;
     };
 
+    // The pointer that the function leaves, on every path to a return, in the slot at slotOffset
+    // of what the parameter points to: the value of its parameter valueArgNo.
+    struct UninitializedSummaryPointerSlotStore
+    {
+        std::uint64_t slotOffset = 0;
+        unsigned valueArgNo = 0;
+    };
+
     struct UninitializedSummaryParamEffect
     {
         std::vector<UninitializedSummaryRange> readBeforeWriteRanges;
@@ -54,6 +62,7 @@ namespace ctrace::stack::analysis
         // path skips is no write for the callers.
         std::vector<UninitializedSummaryRange> vaListWriteRanges;
         std::vector<UninitializedSummaryPointerSlotWrite> pointerSlotWrites;
+        std::vector<UninitializedSummaryPointerSlotStore> pointerSlotStores;
         std::uint64_t hasUnknownReadBeforeWrite : 1 = false;
         std::uint64_t hasUnknownWrite : 1 = false;
         // A write whose size is the parameter writeSizeParam of the function: nothing is

@@ -270,6 +270,18 @@ namespace ctrace::stack::analysis
             }
         };
 
+        // See UninitializedSummaryPointerSlotStore.
+        struct PointerSlotStoreEffect
+        {
+            std::uint64_t slotOffset = 0;
+            unsigned valueArgNo = 0;
+
+            bool operator==(const PointerSlotStoreEffect& other) const
+            {
+                return slotOffset == other.slotOffset && valueArgNo == other.valueArgNo;
+            }
+        };
+
         struct PointerParamEffectSummary
         {
             RangeSet readBeforeWriteRanges;
@@ -278,6 +290,7 @@ namespace ctrace::stack::analysis
             // path skips is not a write for the callers, as before the rule knew of va_copy.
             RangeSet vaListWriteRanges;
             std::vector<PointerSlotWriteEffect> pointerSlotWrites;
+            std::vector<PointerSlotStoreEffect> pointerSlotStores;
             std::uint64_t hasUnknownReadBeforeWrite : 1 = false;
             std::uint64_t hasUnknownWrite : 1 = false;
             // See UninitializedSummaryParamEffect::hasWriteSizedByParam.
@@ -291,6 +304,7 @@ namespace ctrace::stack::analysis
                        writeRanges == other.writeRanges &&
                        vaListWriteRanges == other.vaListWriteRanges &&
                        pointerSlotWrites == other.pointerSlotWrites &&
+                       pointerSlotStores == other.pointerSlotStores &&
                        hasUnknownReadBeforeWrite == other.hasUnknownReadBeforeWrite &&
                        hasUnknownWrite == other.hasUnknownWrite &&
                        hasWriteSizedByParam == other.hasWriteSizedByParam &&
@@ -301,7 +315,8 @@ namespace ctrace::stack::analysis
             {
                 return hasUnknownReadBeforeWrite || hasUnknownWrite || hasWriteSizedByParam ||
                        !readBeforeWriteRanges.empty() || !writeRanges.empty() ||
-                       !vaListWriteRanges.empty() || !pointerSlotWrites.empty();
+                       !vaListWriteRanges.empty() || !pointerSlotWrites.empty() ||
+                       !pointerSlotStores.empty();
             }
         };
 
@@ -1555,6 +1570,17 @@ namespace ctrace::stack::analysis
                 effect.pointerSlotWrites.push_back(candidate);
         }
 
+        static void addPointerSlotStoreEffect(PointerParamEffectSummary& effect,
+                                              std::uint64_t slotOffset, unsigned valueArgNo)
+        {
+            const PointerSlotStoreEffect candidate{slotOffset, valueArgNo};
+            if (std::find(effect.pointerSlotStores.begin(), effect.pointerSlotStores.end(),
+                          candidate) == effect.pointerSlotStores.end())
+            {
+                effect.pointerSlotStores.push_back(candidate);
+            }
+        }
+
         static bool isEmptyParamEffect(const PointerParamEffectSummary& effect)
         {
             return !effect.hasAnyEffect();
@@ -1600,6 +1626,8 @@ namespace ctrace::stack::analysis
                 addPointerSlotWriteEffect(dst, slotWrite.slotOffset, slotWrite.writeSizeBytes,
                                           slotWrite.pointeeOffset, slotWrite.vaList);
             }
+            for (const PointerSlotStoreEffect& slotStore : src.pointerSlotStores)
+                addPointerSlotStoreEffect(dst, slotStore.slotOffset, slotStore.valueArgNo);
             dst.hasUnknownReadBeforeWrite |= src.hasUnknownReadBeforeWrite;
             if (src.hasWriteSizedByParam)
                 addWriteSizedByParam(dst, src.writeSizeParam);
@@ -1618,6 +1646,7 @@ namespace ctrace::stack::analysis
                 effect.writeRanges.clear();
                 effect.vaListWriteRanges.clear();
                 effect.pointerSlotWrites.clear();
+                effect.pointerSlotStores.clear();
                 effect.hasUnknownWrite = true;
             }
         }
@@ -1712,6 +1741,12 @@ namespace ctrace::stack::analysis
                         addPointerSlotWriteEffect(dstEffect, slotWrite.slotOffset,
                                                   slotWrite.writeSizeBytes, slotWrite.pointeeOffset,
                                                   slotWrite.vaList);
+                    }
+                    for (const UninitializedSummaryPointerSlotStore& slotStore :
+                         srcEffect.pointerSlotStores)
+                    {
+                        addPointerSlotStoreEffect(dstEffect, slotStore.slotOffset,
+                                                  slotStore.valueArgNo);
                     }
                     dstEffect.hasUnknownReadBeforeWrite = srcEffect.hasUnknownReadBeforeWrite;
                     dstEffect.hasUnknownWrite = srcEffect.hasUnknownWrite;
@@ -4735,6 +4770,8 @@ namespace ctrace::stack::analysis
                     addPointerSlotWriteEffect(dst, slotWrite.slotOffset, slotWrite.writeSizeBytes,
                                               slotWrite.pointeeOffset, slotWrite.vaList);
                 }
+                for (const UninitializedSummaryPointerSlotStore& slotStore : src.pointerSlotStores)
+                    addPointerSlotStoreEffect(dst, slotStore.slotOffset, slotStore.valueArgNo);
                 dst.hasUnknownReadBeforeWrite = src.hasUnknownReadBeforeWrite;
                 dst.hasUnknownWrite = src.hasUnknownWrite;
                 dst.hasWriteSizedByParam = src.hasWriteSizedByParam;
@@ -4775,6 +4812,10 @@ namespace ctrace::stack::analysis
                         {slotWrite.slotOffset, slotWrite.writeSizeBytes, slotWrite.pointeeOffset,
                          slotWrite.vaList});
                 }
+                exported.pointerSlotStores.reserve(effect.pointerSlotStores.size());
+                for (const PointerSlotStoreEffect& slotStore : effect.pointerSlotStores)
+                    exported.pointerSlotStores.push_back(
+                        {slotStore.slotOffset, slotStore.valueArgNo});
                 exported.hasUnknownReadBeforeWrite = effect.hasUnknownReadBeforeWrite;
                 exported.hasUnknownWrite = effect.hasUnknownWrite;
                 // It counts when the write is not one of unknown size: left out otherwise.
@@ -4790,7 +4831,7 @@ namespace ctrace::stack::analysis
                 if (tail.hasUnknownReadBeforeWrite || tail.hasUnknownWrite ||
                     tail.hasWriteSizedByParam || !tail.readBeforeWriteRanges.empty() ||
                     !tail.writeRanges.empty() || !tail.vaListWriteRanges.empty() ||
-                    !tail.pointerSlotWrites.empty())
+                    !tail.pointerSlotWrites.empty() || !tail.pointerSlotStores.empty())
                 {
                     break;
                 }
@@ -4850,7 +4891,7 @@ namespace ctrace::stack::analysis
             return !effect.hasUnknownReadBeforeWrite && !effect.hasUnknownWrite &&
                    !effect.hasWriteSizedByParam && effect.readBeforeWriteRanges.empty() &&
                    effect.writeRanges.empty() && effect.vaListWriteRanges.empty() &&
-                   effect.pointerSlotWrites.empty();
+                   effect.pointerSlotWrites.empty() && effect.pointerSlotStores.empty();
         }
 
         static std::size_t effectivePublicParamEffectCount(const UninitializedSummaryFunction& fn)
@@ -4897,6 +4938,19 @@ namespace ctrace::stack::analysis
             return true;
         }
 
+        static bool
+        pointerSlotStoresEqual(const std::vector<UninitializedSummaryPointerSlotStore>& lhs,
+                               const std::vector<UninitializedSummaryPointerSlotStore>& rhs)
+        {
+            return std::equal(lhs.begin(), lhs.end(), rhs.begin(), rhs.end(),
+                              [](const UninitializedSummaryPointerSlotStore& left,
+                                 const UninitializedSummaryPointerSlotStore& right)
+                              {
+                                  return left.slotOffset == right.slotOffset &&
+                                         left.valueArgNo == right.valueArgNo;
+                              });
+        }
+
         static bool publicParamEffectEquals(const UninitializedSummaryParamEffect& lhs,
                                             const UninitializedSummaryParamEffect& rhs)
         {
@@ -4907,7 +4961,8 @@ namespace ctrace::stack::analysis
                    rangesEqual(lhs.readBeforeWriteRanges, rhs.readBeforeWriteRanges) &&
                    rangesEqual(lhs.writeRanges, rhs.writeRanges) &&
                    rangesEqual(lhs.vaListWriteRanges, rhs.vaListWriteRanges) &&
-                   pointerSlotWritesEqual(lhs.pointerSlotWrites, rhs.pointerSlotWrites);
+                   pointerSlotWritesEqual(lhs.pointerSlotWrites, rhs.pointerSlotWrites) &&
+                   pointerSlotStoresEqual(lhs.pointerSlotStores, rhs.pointerSlotStores);
         }
 
         static bool publicFunctionSummaryEquals(const UninitializedSummaryFunction& lhs,
@@ -4951,6 +5006,21 @@ namespace ctrace::stack::analysis
                 if (it == dst.pointerSlotWrites.end())
                 {
                     dst.pointerSlotWrites.push_back(slotWrite);
+                    changed = true;
+                }
+            }
+            for (const UninitializedSummaryPointerSlotStore& slotStore : src.pointerSlotStores)
+            {
+                const bool known =
+                    std::any_of(dst.pointerSlotStores.begin(), dst.pointerSlotStores.end(),
+                                [&](const UninitializedSummaryPointerSlotStore& existing)
+                                {
+                                    return existing.slotOffset == slotStore.slotOffset &&
+                                           existing.valueArgNo == slotStore.valueArgNo;
+                                });
+                if (!known)
+                {
+                    dst.pointerSlotStores.push_back(slotStore);
                     changed = true;
                 }
             }
