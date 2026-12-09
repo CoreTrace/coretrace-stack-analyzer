@@ -3211,6 +3211,34 @@ def check_uninitialized_va_list_conditional_copy_cross_tu() -> bool:
     return reads and never_initialized
 
 
+def check_uninitialized_va_list_target_set_by_call() -> bool:
+    """
+    A function that copies through the pointer that a structure holds writes the va_list that
+    this pointer designates when it is called. After a call that stores another pointer in the
+    structure, the va_arg that reads the va_list stored there before is reported, and the new
+    one has a value. A call that writes another field of the structure leaves the pointer as it
+    was: nothing is reported.
+    """
+    title = "a va_list copied through a structure after a call that changes it"
+    reads = _check_cross_tu_rule(
+        f"{title}, reads",
+        "uninitialized-variable",
+        "uninitialized-local-va-list-",
+        "UninitializedLocalRead",
+        [("same file", ["target-set-by-call.c"], ["reads_old_target"])],
+        [],
+    )
+    never_initialized = _check_cross_tu_rule(
+        f"{title}, variables never initialized",
+        "uninitialized-variable",
+        "uninitialized-local-va-list-",
+        "UninitializedLocalVariable",
+        [("same file", ["target-set-by-call.c"], [])],
+        [],
+    )
+    return reads and never_initialized
+
+
 def check_const_param_cross_tu() -> bool:
     """
     #157: a pointer passed only to a function defined in another file, whose parameter points to
@@ -6705,6 +6733,7 @@ def main() -> int:
         check_uninitialized_va_list_holder_cross_tu,
         check_uninitialized_va_list_conditional_copy,
         check_uninitialized_va_list_conditional_copy_cross_tu,
+        check_uninitialized_va_list_target_set_by_call,
         check_uninitialized_snprintf_cross_tu,
         check_uninitialized_snprintf_sized_cross_tu,
         check_uninitialized_snprintf_promoted_size,
