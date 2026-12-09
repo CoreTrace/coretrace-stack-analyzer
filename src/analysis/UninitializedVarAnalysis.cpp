@@ -1799,17 +1799,18 @@ namespace ctrace::stack::analysis
         enum class SlotWrite
         {
             None,
-            // A store of a pointer over the whole slot.
+            // A store of a pointer over the whole slot, or a call that leaves one there.
             StoreOfPointer,
             // A store over part of the slot or at an unknown offset, or a call that may write
             // the slot through the object it is given.
             Other
         };
 
+        // With StoreOfPointer, @stored is the pointer left in the slot.
         static SlotWrite classifySlotWrite(const llvm::Instruction& I, unsigned objectIdx,
                                            std::uint64_t slotOffset,
                                            const TrackedObjectContext& tracked,
-                                           const llvm::DataLayout& DL)
+                                           const llvm::DataLayout& DL, const llvm::Value*& stored)
         {
             unsigned writtenObject = 0;
             std::uint64_t offset = 0;
@@ -1831,9 +1832,10 @@ namespace ctrace::stack::analysis
                 {
                     return SlotWrite::None;
                 }
-                return offset == slotOffset && SI->getValueOperand()->getType()->isPointerTy()
-                           ? SlotWrite::StoreOfPointer
-                           : SlotWrite::Other;
+                if (offset != slotOffset || !SI->getValueOperand()->getType()->isPointerTy())
+                    return SlotWrite::Other;
+                stored = SI->getValueOperand()->stripPointerCasts();
+                return SlotWrite::StoreOfPointer;
             }
             const auto* CB = llvm::dyn_cast<llvm::CallBase>(&I);
             if (!CB || CB->onlyReadsMemory() || llvm::isa<llvm::DbgInfoIntrinsic>(CB))
@@ -1858,13 +1860,14 @@ namespace ctrace::stack::analysis
                            : SlotWrite::None;
             }
             // A function with a complete summary writes, through each of its parameters, only
-            // the bytes that the summary gives. Any other function may write the slot through the
-            // object it is given.
+            // the bytes that the summary gives, and leaves in the slot the argument that it names
+            // there. Any other function may write the slot through the object it is given.
             const llvm::Function* callee = directCallee(*CB);
             const FunctionSummary* summary =
                 callee && tracked.callees ? findCalleeSummary(*callee, *tracked.callees) : nullptr;
             if (summary && !summary->complete)
                 summary = nullptr;
+            const llvm::Value* left = nullptr;
             for (unsigned argNo = 0; argNo < CB->arg_size(); ++argNo)
             {
                 const llvm::Value* arg = CB->getArgOperand(argNo);
@@ -1880,6 +1883,22 @@ namespace ctrace::stack::analysis
                 if (argNo >= summary->paramEffects.size())
                     continue;
                 const PointerParamEffectSummary& effect = summary->paramEffects[argNo];
+                bool leaves = false;
+                for (const PointerSlotStoreEffect& slotStore : effect.pointerSlotStores)
+                {
+                    if (saturatingAdd(offset, slotStore.slotOffset) != slotOffset)
+                        continue;
+                    if (slotStore.valueArgNo >= CB->arg_size())
+                        return SlotWrite::Other;
+                    const llvm::Value* value =
+                        CB->getArgOperand(slotStore.valueArgNo)->stripPointerCasts();
+                    if (left && left != value)
+                        return SlotWrite::Other;
+                    left = value;
+                    leaves = true;
+                }
+                if (leaves)
+                    continue;
                 if (effect.hasUnknownWrite || effect.hasWriteSizedByParam)
                     return SlotWrite::Other;
                 for (const RangeSet* writes : {&effect.writeRanges, &effect.vaListWriteRanges})
@@ -1894,7 +1913,10 @@ namespace ctrace::stack::analysis
                     }
                 }
             }
-            return SlotWrite::None;
+            if (!left)
+                return SlotWrite::None;
+            stored = left;
+            return SlotWrite::StoreOfPointer;
         }
 
         // The pointer that the slot at @slotOffset of the tracked object @objectIdx holds when
@@ -1918,8 +1940,9 @@ namespace ctrace::stack::analysis
                 auto it = before ? std::next(before->getReverseIterator()) : BB.rbegin();
                 for (; it != BB.rend(); ++it)
                 {
+                    const llvm::Value* value = nullptr;
                     const SlotWrite write =
-                        classifySlotWrite(*it, objectIdx, slotOffset, tracked, DL);
+                        classifySlotWrite(*it, objectIdx, slotOffset, tracked, DL, value);
                     if (write == SlotWrite::None)
                         continue;
                     if (write == SlotWrite::Other)
@@ -1927,8 +1950,6 @@ namespace ctrace::stack::analysis
                         known = false;
                         return true;
                     }
-                    const llvm::Value* value =
-                        llvm::cast<llvm::StoreInst>(*it).getValueOperand()->stripPointerCasts();
                     if (held && held != value)
                         known = false;
                     held = value;
@@ -1961,6 +1982,94 @@ namespace ctrace::stack::analysis
                 }
             }
             return known && !(held && fromEntry);
+        }
+
+        // Keeps in @summary each pointer that @F leaves, on every path to a return, in a slot of
+        // what one of its parameters points to, where it is the value of one of its parameters:
+        // one that it stores there, or that a function it calls leaves there.
+        static void keepPointersLeftInSlots(const llvm::Function& F,
+                                            const TrackedObjectContext& tracked,
+                                            const llvm::DataLayout& DL, FunctionSummary& summary)
+        {
+            llvm::SmallVector<const llvm::ReturnInst*, 4> returns;
+            for (const llvm::BasicBlock& BB : F)
+            {
+                if (const auto* ret = llvm::dyn_cast<llvm::ReturnInst>(BB.getTerminator()))
+                    returns.push_back(ret);
+            }
+
+            // The slots of the parameters where a store or a call may leave a pointer.
+            llvm::SmallVector<std::pair<unsigned, std::uint64_t>, 8> slots;
+            const auto noteSlot = [&](const llvm::Value* ptr, std::uint64_t slotOffset)
+            {
+                unsigned objectIdx = 0;
+                std::uint64_t offset = 0;
+                bool hasConstOffset = false;
+                if (!resolveTrackedObjectBase(ptr, tracked, DL, objectIdx, offset,
+                                              hasConstOffset) ||
+                    !hasConstOffset || !isParamObject(tracked.objects[objectIdx]) ||
+                    !tracked.objects[objectIdx].param)
+                {
+                    return;
+                }
+                const std::pair<unsigned, std::uint64_t> slot{objectIdx,
+                                                              saturatingAdd(offset, slotOffset)};
+                if (std::find(slots.begin(), slots.end(), slot) == slots.end())
+                    slots.push_back(slot);
+            };
+            for (const llvm::Instruction& I : llvm::instructions(F))
+            {
+                if (const auto* SI = llvm::dyn_cast<llvm::StoreInst>(&I))
+                {
+                    if (SI->getValueOperand()->getType()->isPointerTy())
+                        noteSlot(SI->getPointerOperand(), 0);
+                    continue;
+                }
+                const auto* CB = llvm::dyn_cast<llvm::CallBase>(&I);
+                const llvm::Function* callee = CB ? directCallee(*CB) : nullptr;
+                const FunctionSummary* calleeSummary =
+                    callee && tracked.callees ? findCalleeSummary(*callee, *tracked.callees)
+                                              : nullptr;
+                if (!calleeSummary || !calleeSummary->complete)
+                    continue;
+                const std::size_t count =
+                    std::min<std::size_t>(CB->arg_size(), calleeSummary->paramEffects.size());
+                for (std::size_t argNo = 0; argNo < count; ++argNo)
+                {
+                    for (const PointerSlotStoreEffect& slotStore :
+                         calleeSummary->paramEffects[argNo].pointerSlotStores)
+                    {
+                        noteSlot(CB->getArgOperand(static_cast<unsigned>(argNo)),
+                                 slotStore.slotOffset);
+                    }
+                }
+            }
+
+            for (const auto& [objectIdx, slotOffset] : slots)
+            {
+                const llvm::Argument* value = nullptr;
+                const auto leavesValue = [&](const llvm::ReturnInst* ret)
+                {
+                    const llvm::Value* held = nullptr;
+                    if (!resolvePointerHeldAt(*ret, objectIdx, slotOffset, tracked, DL, held) ||
+                        !held)
+                    {
+                        return false;
+                    }
+                    const auto* arg = llvm::dyn_cast<llvm::Argument>(
+                        peelPointerFromSingleStoreSlot(held)->stripPointerCasts());
+                    if (!arg || (value && value != arg))
+                        return false;
+                    value = arg;
+                    return true;
+                };
+                if (!returns.empty() && llvm::all_of(returns, leavesValue))
+                {
+                    addPointerSlotStoreEffect(
+                        getParamEffect(summary, *tracked.objects[objectIdx].param), slotOffset,
+                        value->getArgNo());
+                }
+            }
         }
 
         static bool hasCtorToken(llvm::StringRef symbol, llvm::StringRef token)
@@ -4510,6 +4619,7 @@ namespace ctrace::stack::analysis
                     }
                 }
                 keepVaListWritesMadeOnEveryPath(F, vaListWrites, *outSummary);
+                keepPointersLeftInSlots(F, tracked, DL, *outSummary);
                 if (!converged)
                 {
                     downgradeWriteClaims(*outSummary);
