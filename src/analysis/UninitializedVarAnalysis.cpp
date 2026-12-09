@@ -278,6 +278,7 @@ namespace ctrace::stack::analysis
         {
             std::uint64_t slotOffset = 0;
             unsigned valueArgNo = 0;
+            std::uint8_t reservedPadding[4] = {};
 
             bool operator==(const PointerSlotStoreEffect& other) const
             {
