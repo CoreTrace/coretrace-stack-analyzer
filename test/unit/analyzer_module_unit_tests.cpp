@@ -1701,6 +1701,126 @@ define void @stores_own_then_copies(ptr %holder, ptr %from) {
         return report.failures == 0;
     }
 
+    /// A function that leaves the value of one of its parameters in a slot of what another one
+    /// points to, on every path to its return, keeps it in its summary. After a call to it, or
+    /// to a function that calls it, a copy through that slot writes the va_list that the caller
+    /// gave it: so when the caller calls the copier next, and when the function itself copies
+    /// after it. A function that stores it on one path only, or that stores another pointer,
+    /// leaves no known pointer there. In one module and in another one given its summaries.
+    bool testUninitializedSummaryKeepsThePointerLeftInASlot(TestReport& report)
+    {
+        using namespace ctrace::stack::analysis;
+        const std::string header = "target datalayout = \"e-m:o-i64:64-i128:128-n32:64-S128\"\n"
+                                   "target triple = \"arm64-apple-macosx15.0.0\"\n";
+        const std::string callees = R"IR(
+@other = global ptr null
+
+declare void @llvm.va_copy.p0(ptr, ptr)
+
+define void @set_target(ptr %holder, ptr %fresh, i1 %retarget) {
+  store ptr %fresh, ptr %holder
+  ret void
+}
+
+define void @set_target_through_call(ptr %holder, ptr %fresh, i1 %retarget) {
+  call void @set_target(ptr %holder, ptr %fresh, i1 %retarget)
+  ret void
+}
+
+define void @maybe_set_target(ptr %holder, ptr %fresh, i1 %retarget) {
+entry:
+  br i1 %retarget, label %store, label %done
+store:
+  store ptr %fresh, ptr %holder
+  br label %done
+done:
+  ret void
+}
+
+define void @set_target_to_global(ptr %holder, ptr %fresh, i1 %retarget) {
+  store ptr @other, ptr %holder
+  ret void
+}
+
+define void @copies_through_holder(ptr %holder, ptr %from) {
+  %target = load ptr, ptr %holder
+  call void @llvm.va_copy.p0(ptr %target, ptr %from)
+  ret void
+}
+
+define void @sets_target_then_copies(ptr %holder, ptr %fresh, ptr %from) {
+  call void @set_target(ptr %holder, ptr %fresh, i1 true)
+  %target = load ptr, ptr %holder
+  call void @llvm.va_copy.p0(ptr %target, ptr %from)
+  ret void
+}
+)IR";
+        // Each reader gives %untouched a value, stores it in the structure, makes the calls of
+        // @calls, and reads %fresh.
+        const auto reader = [](const std::string& name, const std::string& calls)
+        {
+            return "define ptr @" + name +
+                   "(ptr %from, i1 %retarget) {\n"
+                   "  %untouched = alloca ptr\n  %fresh = alloca ptr\n  %holder = alloca ptr\n"
+                   "  store ptr null, ptr %untouched\n  store ptr %untouched, ptr %holder\n" +
+                   calls + "  %value = load ptr, ptr %fresh\n  ret ptr %value\n}\n";
+        };
+        const auto setsThenCopies = [](const std::string& setter)
+        {
+            return "  call void @" + setter +
+                   "(ptr %holder, ptr %fresh, i1 %retarget)\n"
+                   "  call void @copies_through_holder(ptr %holder, ptr %from)\n";
+        };
+        const std::string readers =
+            reader("reads_fresh_after_set_target", setsThenCopies("set_target")) +
+            reader("reads_fresh_after_set_target_through_call",
+                   setsThenCopies("set_target_through_call")) +
+            reader("reads_fresh_after_maybe_set_target", setsThenCopies("maybe_set_target")) +
+            reader("reads_fresh_after_set_target_to_global",
+                   setsThenCopies("set_target_to_global")) +
+            reader("reads_fresh_after_copy_behind_set_target",
+                   "  call void @sets_target_then_copies(ptr %holder, ptr %fresh, ptr %from)\n");
+        const std::string declarations = "declare void @set_target(ptr, ptr, i1)\n"
+                                         "declare void @set_target_through_call(ptr, ptr, i1)\n"
+                                         "declare void @maybe_set_target(ptr, ptr, i1)\n"
+                                         "declare void @set_target_to_global(ptr, ptr, i1)\n"
+                                         "declare void @copies_through_holder(ptr, ptr)\n"
+                                         "declare void @sets_target_then_copies(ptr, ptr, ptr)\n";
+        const std::set<std::string> expected{"reads_fresh_after_maybe_set_target",
+                                             "reads_fresh_after_set_target_to_global"};
+
+        const auto sameModule = uninitializedReadsIn(header + callees + readers);
+        report.expect(sameModule && *sameModule == expected,
+                      "Pointer left in a slot: in one module, the copy after the call goes to the "
+                      "va_list that the call left there");
+
+        llvm::LLVMContext context;
+        llvm::SMDiagnostic error;
+        const std::unique_ptr<llvm::Module> definitions =
+            llvm::parseAssemblyString(header + callees, error, context);
+        const std::unique_ptr<llvm::Module> uses =
+            llvm::parseAssemblyString(header + declarations + readers, error, context);
+        if (!definitions || !uses)
+        {
+            report.expect(false, "Pointer left in a slot: the IR of the two modules does not "
+                                 "parse");
+            return false;
+        }
+        const auto analyzeAll = [](const llvm::Function&) { return true; };
+        const UninitializedSummaryIndex index = buildUninitializedSummaryIndex(
+            *definitions, analyzeAll, static_cast<const UninitializedSummaryIndex*>(nullptr));
+        std::set<std::string> acrossModules;
+        for (const UninitializedLocalReadIssue& issue :
+             analyzeUninitializedLocalReads(*uses, analyzeAll, &index))
+        {
+            acrossModules.insert(issue.funcName);
+        }
+        report.expect(acrossModules == expected,
+                      "Pointer left in a slot: across modules, the copy after the call goes to "
+                      "the va_list that the call left there");
+        return report.failures == 0;
+    }
+
     bool testUninitializedSummaryKeysAreLinkerSymbols(const std::filesystem::path& repoRoot,
                                                       TestReport& report)
     {
@@ -4981,6 +5101,7 @@ int main(int argc, char** argv)
     (void)testUninitializedVaListCopyCountsWhenMadeBeforeEveryReturn(report);
     (void)testUninitializedHeldPointerWriteGoesWhereThePointerPoints(report);
     (void)testUninitializedHeldPointerIsTheOneAtTheCall(report);
+    (void)testUninitializedSummaryKeepsThePointerLeftInASlot(report);
     (void)testUninitializedIncompleteSummaries(repoRoot, report);
     (void)testUninitializedIncompleteSummariesInOneFile(repoRoot, report);
     (void)testCrossTUDriverMarksUnconvergedCycles(report);
