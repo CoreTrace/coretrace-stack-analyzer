@@ -24,6 +24,9 @@ from typing import Optional
 DEFAULT_ANALYZER = Path("./build/stack_usage_analyzer")
 DEFAULT_TEST_DIR = Path("test")
 DEFAULT_CACHE_DIR = Path(".cache/run_test")
+# Sources that a dedicated check analyzes with the files they go with: unlike those of the test
+# directory, check_file never analyzes them alone.
+FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
 
 
 # A single analyzer invocation that outlives this budget is treated as hung.
@@ -3189,12 +3192,15 @@ def check_uninitialized_va_list_conditional_copy() -> bool:
 def check_uninitialized_va_list_conditional_copy_cross_tu() -> bool:
     """
     The same copies, made by the functions of another file: their summaries keep a copy made on
-    every path to the return, and not one that a path skips, whatever the sort order.
+    every path to the return, and not one that a path skips, whatever the sort order. The two
+    files are in FIXTURES_DIR: the caller's file alone also reports the reads after the copies
+    that every path makes through a structure, as the write presumed of a function it does not
+    see does not reach the va_list that the structure holds.
     """
     title = "a va_list that a function of another file copies on one path or on every path"
     reads = _check_cross_tu_rule(
         f"{title}, reads",
-        "uninitialized-variable",
+        str(FIXTURES_DIR),
         "cross-tu-uninitialized-va-list-conditional-",
         "UninitializedLocalRead",
         [("def and use", ["def.c", "use.c"], _VA_LIST_MAYBE_COPIED)],
@@ -3202,7 +3208,7 @@ def check_uninitialized_va_list_conditional_copy_cross_tu() -> bool:
     )
     never_initialized = _check_cross_tu_rule(
         f"{title}, variables never initialized",
-        "uninitialized-variable",
+        str(FIXTURES_DIR),
         "cross-tu-uninitialized-va-list-conditional-",
         "UninitializedLocalVariable",
         [("def and use", ["def.c", "use.c"], [])],
@@ -3367,7 +3373,8 @@ def _check_cross_tu_rule(
     """
     Runs each case in both passes: the analyzer over its fixtures, then the functions reported
     under rule_id. The analyzer sorts its inputs: copied_cases run on copies named so that the
-    files keep the listed order.
+    files keep the listed order. directory is under the test directory, or absolute, such as
+    FIXTURES_DIR.
     """
     print(f"=== Testing {title} ===")
     fixtures = RUN_CONFIG.test_dir / directory
