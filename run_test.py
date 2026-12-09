@@ -3182,6 +3182,31 @@ def check_uninitialized_va_list_conditional_copy() -> bool:
     return reads and never_initialized
 
 
+def check_uninitialized_va_list_conditional_copy_cross_tu() -> bool:
+    """
+    The same copies, made by the functions of another file: their summaries keep a copy made on
+    every path to the return, and not one that a path skips, whatever the sort order.
+    """
+    title = "a va_list that a function of another file copies on one path or on every path"
+    reads = _check_cross_tu_rule(
+        f"{title}, reads",
+        "uninitialized-variable",
+        "cross-tu-uninitialized-va-list-conditional-",
+        "UninitializedLocalRead",
+        [("def and use", ["def.c", "use.c"], _VA_LIST_MAYBE_COPIED)],
+        [("use sorted first", ["use.c", "def.c"], _VA_LIST_MAYBE_COPIED)],
+    )
+    never_initialized = _check_cross_tu_rule(
+        f"{title}, variables never initialized",
+        "uninitialized-variable",
+        "cross-tu-uninitialized-va-list-conditional-",
+        "UninitializedLocalVariable",
+        [("def and use", ["def.c", "use.c"], [])],
+        [("use sorted first", ["use.c", "def.c"], [])],
+    )
+    return reads and never_initialized
+
+
 def check_const_param_cross_tu() -> bool:
     """
     #157: a pointer passed only to a function defined in another file, whose parameter points to
@@ -6675,6 +6700,7 @@ def main() -> int:
         check_uninitialized_va_list_cross_tu,
         check_uninitialized_va_list_holder_cross_tu,
         check_uninitialized_va_list_conditional_copy,
+        check_uninitialized_va_list_conditional_copy_cross_tu,
         check_uninitialized_snprintf_cross_tu,
         check_uninitialized_snprintf_sized_cross_tu,
         check_uninitialized_snprintf_promoted_size,
