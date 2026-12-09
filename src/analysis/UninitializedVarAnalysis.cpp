@@ -16,6 +16,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -4452,6 +4453,33 @@ namespace ctrace::stack::analysis
             }
         }
 
+        // Appends `issues` to `out`, one for each variable, kind and callee at one place of the
+        // source: a read written once there may be several loads, as va_arg on x86_64 Linux,
+        // which loads the offset of the next register, then the register save area or the area
+        // of the arguments on the stack. The place is the whole debug location, which LLVM
+        // uniques: its scope and inlining site keep apart reads at the same line and column of
+        // two headers or of two inlined calls. An issue whose instruction has no location, or one
+        // at line 0, is kept.
+        static void appendIssuesOncePerPlace(const std::vector<UninitializedLocalReadIssue>& issues,
+                                             std::vector<UninitializedLocalReadIssue>& out)
+        {
+            std::set<std::tuple<std::string, UninitializedLocalIssueKind, std::string,
+                                const llvm::DILocation*>>
+                places;
+            for (const UninitializedLocalReadIssue& issue : issues)
+            {
+                const llvm::DebugLoc place =
+                    issue.inst ? issue.inst->getDebugLoc() : llvm::DebugLoc();
+                if (place && place.getLine() != 0 &&
+                    !places.emplace(issue.varName, issue.kind, issue.calleeName, place.get())
+                         .second)
+                {
+                    continue;
+                }
+                out.push_back(issue);
+            }
+        }
+
         static void analyzeFunction(const llvm::Function& F, const llvm::DataLayout& DL,
                                     const FunctionSummaryMap& summaries,
                                     const ExternalSummaryMapByName* externalSummariesByName,
@@ -4657,7 +4685,7 @@ namespace ctrace::stack::analysis
             // Issues were collected during the last fixpoint iteration.
             // Transfer pendingIssues to the output.
             if (outIssues)
-                outIssues->insert(outIssues->end(), pendingIssues.begin(), pendingIssues.end());
+                appendIssuesOncePerPlace(pendingIssues, *outIssues);
 
             for (unsigned idx = 0; idx < trackedCount; ++idx)
             {
