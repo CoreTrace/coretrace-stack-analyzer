@@ -1725,6 +1725,127 @@ namespace ctrace::stack::analysis
                                             outSlotOffset, outHasConstSlotOffset);
         }
 
+        // How @I changes the pointer that the tracked object @objectIdx holds at @slotOffset.
+        enum class SlotWrite
+        {
+            None,
+            // A store of a pointer over the whole slot.
+            StoreOfPointer,
+            // A store over part of the slot or at an unknown offset, or a call given the object.
+            Other
+        };
+
+        static SlotWrite classifySlotWrite(const llvm::Instruction& I, unsigned objectIdx,
+                                           std::uint64_t slotOffset,
+                                           const TrackedObjectContext& tracked,
+                                           const llvm::DataLayout& DL)
+        {
+            unsigned writtenObject = 0;
+            std::uint64_t offset = 0;
+            bool hasConstOffset = false;
+            if (const auto* SI = llvm::dyn_cast<llvm::StoreInst>(&I))
+            {
+                if (!resolveTrackedObjectBase(SI->getPointerOperand(), tracked, DL, writtenObject,
+                                              offset, hasConstOffset) ||
+                    writtenObject != objectIdx)
+                {
+                    return SlotWrite::None;
+                }
+                if (!hasConstOffset)
+                    return SlotWrite::Other;
+                const std::uint64_t size =
+                    getTypeStoreSizeBytes(SI->getValueOperand()->getType(), DL);
+                if (offset >= saturatingAdd(slotOffset, DL.getPointerSize()) ||
+                    saturatingAdd(offset, size) <= slotOffset)
+                {
+                    return SlotWrite::None;
+                }
+                return offset == slotOffset && SI->getValueOperand()->getType()->isPointerTy()
+                           ? SlotWrite::StoreOfPointer
+                           : SlotWrite::Other;
+            }
+            const auto* CB = llvm::dyn_cast<llvm::CallBase>(&I);
+            if (!CB || CB->onlyReadsMemory() || llvm::isa<llvm::DbgInfoIntrinsic>(CB))
+                return SlotWrite::None;
+            for (const llvm::Use& arg : CB->args())
+            {
+                if (arg->getType()->isPointerTy() &&
+                    resolveTrackedObjectBase(arg.get(), tracked, DL, writtenObject, offset,
+                                             hasConstOffset) &&
+                    writtenObject == objectIdx)
+                {
+                    return SlotWrite::Other;
+                }
+            }
+            return SlotWrite::None;
+        }
+
+        // The pointer that @load reads from the slot at @slotOffset of the tracked object
+        // @objectIdx: the one held there when the function was entered (true, @held left null),
+        // or the one that every store of this function that reaches @load wrote there (true,
+        // @held set). False when the stores that reach it write different pointers, when the
+        // pointer of the entry and a store both reach it, or when another write may change it.
+        static bool resolvePointerHeldAtLoad(const llvm::LoadInst& load, unsigned objectIdx,
+                                             std::uint64_t slotOffset,
+                                             const TrackedObjectContext& tracked,
+                                             const llvm::DataLayout& DL, const llvm::Value*& held)
+        {
+            held = nullptr;
+            bool known = true;
+            bool fromEntry = false;
+            // Whether @BB writes the slot before @before, or before its end without one; the
+            // last such write sets @held or makes the pointer unknown.
+            const auto lastWriteIn = [&](const llvm::BasicBlock& BB,
+                                         const llvm::Instruction* before) -> bool
+            {
+                auto it = before ? std::next(before->getReverseIterator()) : BB.rbegin();
+                for (; it != BB.rend(); ++it)
+                {
+                    const SlotWrite write =
+                        classifySlotWrite(*it, objectIdx, slotOffset, tracked, DL);
+                    if (write == SlotWrite::None)
+                        continue;
+                    if (write == SlotWrite::Other)
+                    {
+                        known = false;
+                        return true;
+                    }
+                    const llvm::Value* value =
+                        llvm::cast<llvm::StoreInst>(*it).getValueOperand()->stripPointerCasts();
+                    if (held && held != value)
+                        known = false;
+                    held = value;
+                    return true;
+                }
+                return false;
+            };
+
+            const llvm::BasicBlock* start = load.getParent();
+            if (!lastWriteIn(*start, &load))
+            {
+                llvm::SmallPtrSet<const llvm::BasicBlock*, 16> visited;
+                llvm::SmallVector<const llvm::BasicBlock*, 16> worklist;
+                const auto enterPredecessors = [&](const llvm::BasicBlock& BB)
+                {
+                    if (BB.isEntryBlock())
+                        fromEntry = true;
+                    for (const llvm::BasicBlock* pred : llvm::predecessors(&BB))
+                    {
+                        if (visited.insert(pred).second)
+                            worklist.push_back(pred);
+                    }
+                };
+                enterPredecessors(*start);
+                while (!worklist.empty() && known)
+                {
+                    const llvm::BasicBlock* BB = worklist.pop_back_val();
+                    if (!lastWriteIn(*BB, nullptr))
+                        enterPredecessors(*BB);
+                }
+            }
+            return known && !(held && fromEntry);
+        }
+
         static bool hasCtorToken(llvm::StringRef symbol, llvm::StringRef token)
         {
             std::size_t pos = symbol.find(token);
@@ -1920,12 +2041,14 @@ namespace ctrace::stack::analysis
         // A write of @writeSizeBytes from @writeOffsetBytes past @ptrOperand; a size of zero
         // writes to the end of the object. With @vaListWrite, the write is that va_start or
         // va_copy, or a call that makes one: the summary of the function keeps it only made
-        // before every return.
+        // before every return. @heldDepth counts the pointers followed from the slots that held
+        // them.
         static void markKnownWriteOnPointerOperand(
             const llvm::Value* ptrOperand, const TrackedObjectContext& tracked,
             const llvm::DataLayout& DL, InitRangeState& initialized, llvm::BitVector* writeSeen,
             FunctionSummary* currentSummary, std::uint64_t writeSizeBytes = 0,
-            std::uint64_t writeOffsetBytes = 0, const llvm::Instruction* vaListWrite = nullptr)
+            std::uint64_t writeOffsetBytes = 0, const llvm::Instruction* vaListWrite = nullptr,
+            unsigned heldDepth = 0)
         {
             if (!ptrOperand || !ptrOperand->getType()->isPointerTy())
                 return;
@@ -1945,6 +2068,28 @@ namespace ctrace::stack::analysis
                     if (!hasConstSlotOffset)
                     {
                         paramEffect.hasUnknownWrite = true;
+                        return;
+                    }
+
+                    // The write goes where the slot points when it is made: through the pointer
+                    // that the caller left there, or through the one that this function stored
+                    // there since. Where that depends on the path, it goes nowhere known.
+                    constexpr unsigned maxHeldDepth = 4;
+                    const llvm::Value* held = nullptr;
+                    if (!resolvePointerHeldAtLoad(
+                            llvm::cast<llvm::LoadInst>(*ptrOperand->stripPointerCasts()),
+                            slotObjectIdx, slotOffset, tracked, DL, held))
+                    {
+                        return;
+                    }
+                    if (held)
+                    {
+                        if (heldDepth < maxHeldDepth)
+                        {
+                            markKnownWriteOnPointerOperand(
+                                held, tracked, DL, initialized, writeSeen, currentSummary,
+                                writeSizeBytes, writeOffsetBytes, vaListWrite, heldDepth + 1);
+                        }
                         return;
                     }
 
