@@ -4129,6 +4129,17 @@ namespace ctrace::stack::analysis
                 if (!resolveTrackedObjectBase(SI->getPointerOperand(), tracked, DL, objectIdx,
                                               offset, hasConstOffset))
                 {
+                    // A store through the pointer that the object of a parameter holds writes,
+                    // for the callers, where that pointer points.
+                    std::int64_t pointeeOffset = 0;
+                    const llvm::Value* base = llvm::GetPointerBaseWithConstantOffset(
+                        SI->getPointerOperand(), pointeeOffset, DL);
+                    if (currentSummary && base && pointeeOffset >= 0)
+                    {
+                        markKnownWriteOnPointerOperand(base, tracked, DL, initialized, writeSeen,
+                                                       currentSummary, storeSize,
+                                                       static_cast<std::uint64_t>(pointeeOffset));
+                    }
                     return;
                 }
 
