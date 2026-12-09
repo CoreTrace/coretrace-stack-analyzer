@@ -13,9 +13,11 @@
 #include <fstream>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -175,6 +177,20 @@ namespace ctrace::stack::analysis
             std::function<PromotedValues&()> get;
         };
 
+        // A va_start or a va_copy into the va_list of a caller, seen while the summary of a
+        // function is built: through the parameter @argNo, or through the pointer that this
+        // parameter holds at @slotOffset, it writes @size bytes from @begin of the pointee, in
+        // @block.
+        struct PendingVaListWrite
+        {
+            unsigned argNo = 0;
+            bool throughSlot = false;
+            std::uint64_t slotOffset = 0;
+            std::uint64_t begin = 0;
+            std::uint64_t size = 0;
+            const llvm::BasicBlock* block = nullptr;
+        };
+
         struct TrackedObjectContext
         {
             std::vector<TrackedMemoryObject> objects;
@@ -182,7 +198,49 @@ namespace ctrace::stack::analysis
             llvm::DenseMap<const llvm::Argument*, unsigned> paramIndex;
             // Set for the whole analysis of the function.
             const ValueFacts* values = nullptr;
+            // Set while the summary of the function is built: the va_list writes that it makes
+            // for its callers, which the summary keeps only made on every path to a return.
+            std::vector<PendingVaListWrite>* vaListWrites = nullptr;
         };
+
+        // Notes, for the summary being built, a va_list write that @at makes for the callers
+        // through @param, or through the pointer that @param holds at @slotOffset.
+        static void noteVaListWrite(const TrackedObjectContext& tracked,
+                                    const llvm::Instruction& at, const llvm::Argument& param,
+                                    bool throughSlot, std::uint64_t slotOffset, std::uint64_t begin,
+                                    std::uint64_t size)
+        {
+            if (tracked.vaListWrites)
+            {
+                tracked.vaListWrites->push_back(
+                    {param.getArgNo(), throughSlot, slotOffset, begin, size, at.getParent()});
+            }
+        }
+
+        // Whether every path from the entry of @F to a return goes through one of @blocks.
+        static bool
+        isOnEveryPathToReturn(const llvm::Function& F,
+                              const llvm::SmallPtrSetImpl<const llvm::BasicBlock*>& blocks)
+        {
+            const llvm::BasicBlock* entry = &F.getEntryBlock();
+            if (blocks.contains(entry))
+                return true;
+            llvm::SmallPtrSet<const llvm::BasicBlock*, 32> visited;
+            llvm::SmallVector<const llvm::BasicBlock*, 32> worklist{entry};
+            visited.insert(entry);
+            while (!worklist.empty())
+            {
+                const llvm::BasicBlock* BB = worklist.pop_back_val();
+                if (llvm::isa<llvm::ReturnInst>(BB->getTerminator()))
+                    return false;
+                for (const llvm::BasicBlock* next : llvm::successors(BB))
+                {
+                    if (!blocks.contains(next) && visited.insert(next).second)
+                        worklist.push_back(next);
+                }
+            }
+            return true;
+        }
 
         struct MemoryAccess
         {
@@ -199,11 +257,13 @@ namespace ctrace::stack::analysis
             std::uint64_t slotOffset = 0;
             std::uint64_t writeSizeBytes = 0; // 0 => unknown/full pointee write.
             std::uint64_t pointeeOffset = 0;  // Where the write starts in the pointee.
+            // A va_start or va_copy, which counts only made before every return.
+            bool vaList = false;
 
             bool operator==(const PointerSlotWriteEffect& other) const
             {
                 return slotOffset == other.slotOffset && writeSizeBytes == other.writeSizeBytes &&
-                       pointeeOffset == other.pointeeOffset;
+                       pointeeOffset == other.pointeeOffset && vaList == other.vaList;
             }
         };
 
@@ -211,6 +271,9 @@ namespace ctrace::stack::analysis
         {
             RangeSet readBeforeWriteRanges;
             RangeSet writeRanges;
+            // The bytes that a va_start or a va_copy writes on every path to a return: one that a
+            // path skips is not a write for the callers, as before the rule knew of va_copy.
+            RangeSet vaListWriteRanges;
             std::vector<PointerSlotWriteEffect> pointerSlotWrites;
             std::uint64_t hasUnknownReadBeforeWrite : 1 = false;
             std::uint64_t hasUnknownWrite : 1 = false;
@@ -223,6 +286,7 @@ namespace ctrace::stack::analysis
             {
                 return readBeforeWriteRanges == other.readBeforeWriteRanges &&
                        writeRanges == other.writeRanges &&
+                       vaListWriteRanges == other.vaListWriteRanges &&
                        pointerSlotWrites == other.pointerSlotWrites &&
                        hasUnknownReadBeforeWrite == other.hasUnknownReadBeforeWrite &&
                        hasUnknownWrite == other.hasUnknownWrite &&
@@ -234,7 +298,7 @@ namespace ctrace::stack::analysis
             {
                 return hasUnknownReadBeforeWrite || hasUnknownWrite || hasWriteSizedByParam ||
                        !readBeforeWriteRanges.empty() || !writeRanges.empty() ||
-                       !pointerSlotWrites.empty();
+                       !vaListWriteRanges.empty() || !pointerSlotWrites.empty();
             }
         };
 
@@ -1446,9 +1510,10 @@ namespace ctrace::stack::analysis
         static void addPointerSlotWriteEffect(PointerParamEffectSummary& effect,
                                               std::uint64_t slotOffset,
                                               std::uint64_t writeSizeBytes,
-                                              std::uint64_t pointeeOffset)
+                                              std::uint64_t pointeeOffset, bool vaList)
         {
-            const PointerSlotWriteEffect candidate{slotOffset, writeSizeBytes, pointeeOffset};
+            const PointerSlotWriteEffect candidate{slotOffset, writeSizeBytes, pointeeOffset,
+                                                   vaList};
             auto it = std::find(effect.pointerSlotWrites.begin(), effect.pointerSlotWrites.end(),
                                 candidate);
             if (it == effect.pointerSlotWrites.end())
@@ -1493,10 +1558,12 @@ namespace ctrace::stack::analysis
                 addRange(dst.readBeforeWriteRanges, rr.begin, rr.end);
             for (const ByteRange& wr : src.writeRanges)
                 addRange(dst.writeRanges, wr.begin, wr.end);
+            for (const ByteRange& wr : src.vaListWriteRanges)
+                addRange(dst.vaListWriteRanges, wr.begin, wr.end);
             for (const PointerSlotWriteEffect& slotWrite : src.pointerSlotWrites)
             {
                 addPointerSlotWriteEffect(dst, slotWrite.slotOffset, slotWrite.writeSizeBytes,
-                                          slotWrite.pointeeOffset);
+                                          slotWrite.pointeeOffset, slotWrite.vaList);
             }
             dst.hasUnknownReadBeforeWrite |= src.hasUnknownReadBeforeWrite;
             if (src.hasWriteSizedByParam)
@@ -1514,8 +1581,37 @@ namespace ctrace::stack::analysis
                 if (!effect.hasAnyEffect())
                     continue;
                 effect.writeRanges.clear();
+                effect.vaListWriteRanges.clear();
                 effect.pointerSlotWrites.clear();
                 effect.hasUnknownWrite = true;
+            }
+        }
+
+        // Keeps in @summary each va_list write of @writes that every path from the entry of @F
+        // to a return makes, in one block or in several: a write of the same bytes of the same
+        // destination in each.
+        static void keepVaListWritesMadeOnEveryPath(const llvm::Function& F,
+                                                    llvm::ArrayRef<PendingVaListWrite> writes,
+                                                    FunctionSummary& summary)
+        {
+            using Destination =
+                std::tuple<unsigned, bool, std::uint64_t, std::uint64_t, std::uint64_t>;
+            std::map<Destination, llvm::SmallPtrSet<const llvm::BasicBlock*, 4>> blocks;
+            for (const PendingVaListWrite& write : writes)
+            {
+                blocks[{write.argNo, write.throughSlot, write.slotOffset, write.begin, write.size}]
+                    .insert(write.block);
+            }
+            for (const auto& [destination, writers] : blocks)
+            {
+                if (!isOnEveryPathToReturn(F, writers))
+                    continue;
+                const auto& [argNo, throughSlot, slotOffset, begin, size] = destination;
+                PointerParamEffectSummary& effect = summary.paramEffects[argNo];
+                if (throughSlot)
+                    addPointerSlotWriteEffect(effect, slotOffset, size, begin, true);
+                else
+                    addRange(effect.vaListWriteRanges, begin, saturatingAdd(begin, size));
             }
         }
 
@@ -1571,12 +1667,16 @@ namespace ctrace::stack::analysis
                     {
                         addRange(dstEffect.writeRanges, wr.begin, wr.end);
                     }
+                    for (const UninitializedSummaryRange& wr : srcEffect.vaListWriteRanges)
+                    {
+                        addRange(dstEffect.vaListWriteRanges, wr.begin, wr.end);
+                    }
                     for (const UninitializedSummaryPointerSlotWrite& slotWrite :
                          srcEffect.pointerSlotWrites)
                     {
                         addPointerSlotWriteEffect(dstEffect, slotWrite.slotOffset,
-                                                  slotWrite.writeSizeBytes,
-                                                  slotWrite.pointeeOffset);
+                                                  slotWrite.writeSizeBytes, slotWrite.pointeeOffset,
+                                                  slotWrite.vaList);
                     }
                     dstEffect.hasUnknownReadBeforeWrite = srcEffect.hasUnknownReadBeforeWrite;
                     dstEffect.hasUnknownWrite = srcEffect.hasUnknownWrite;
@@ -1818,12 +1918,14 @@ namespace ctrace::stack::analysis
         }
 
         // A write of @writeSizeBytes from @writeOffsetBytes past @ptrOperand; a size of zero
-        // writes to the end of the object.
+        // writes to the end of the object. With @vaListWrite, the write is that va_start or
+        // va_copy, or a call that makes one: the summary of the function keeps it only made
+        // before every return.
         static void markKnownWriteOnPointerOperand(
             const llvm::Value* ptrOperand, const TrackedObjectContext& tracked,
             const llvm::DataLayout& DL, InitRangeState& initialized, llvm::BitVector* writeSeen,
             FunctionSummary* currentSummary, std::uint64_t writeSizeBytes = 0,
-            std::uint64_t writeOffsetBytes = 0)
+            std::uint64_t writeOffsetBytes = 0, const llvm::Instruction* vaListWrite = nullptr)
         {
             if (!ptrOperand || !ptrOperand->getType()->isPointerTy())
                 return;
@@ -1846,8 +1948,16 @@ namespace ctrace::stack::analysis
                         return;
                     }
 
-                    addPointerSlotWriteEffect(paramEffect, slotOffset, writeSizeBytes,
-                                              writeOffsetBytes);
+                    if (vaListWrite)
+                    {
+                        noteVaListWrite(tracked, *vaListWrite, *slotObj.param, true, slotOffset,
+                                        writeOffsetBytes, writeSizeBytes);
+                    }
+                    else
+                    {
+                        addPointerSlotWriteEffect(paramEffect, slotOffset, writeSizeBytes,
+                                                  writeOffsetBytes, false);
+                    }
                     return;
                 }
             }
@@ -1886,19 +1996,27 @@ namespace ctrace::stack::analysis
             if (!currentSummary || !isParamObject(obj) || !obj.param)
                 return;
 
+            PointerParamEffectSummary& effect = getParamEffect(*currentSummary, *obj.param);
             if (hasConstOffset)
             {
                 std::uint64_t clippedBegin = 0;
                 std::uint64_t clippedEnd = 0;
                 if (clipRangeToObject(obj, mappedBegin, mappedEnd, clippedBegin, clippedEnd))
                 {
-                    addRange(getParamEffect(*currentSummary, *obj.param).writeRanges, clippedBegin,
-                             clippedEnd);
+                    if (vaListWrite)
+                    {
+                        noteVaListWrite(tracked, *vaListWrite, *obj.param, false, 0, clippedBegin,
+                                        clippedEnd - clippedBegin);
+                    }
+                    else
+                    {
+                        addRange(effect.writeRanges, clippedBegin, clippedEnd);
+                    }
                 }
             }
             else
             {
-                getParamEffect(*currentSummary, *obj.param).hasUnknownWrite = true;
+                effect.hasUnknownWrite = true;
             }
         }
 
@@ -3299,16 +3417,25 @@ namespace ctrace::stack::analysis
                             {
                                 markKnownWriteOnPointerOperand(
                                     storedPtr, tracked, DL, initialized, writeSeen, currentSummary,
-                                    slotWrite.writeSizeBytes, slotWrite.pointeeOffset);
+                                    slotWrite.writeSizeBytes, slotWrite.pointeeOffset,
+                                    slotWrite.vaList ? &CB : nullptr);
                             }
 
                             if (currentSummary && isParamObject(obj) && obj.param)
                             {
-                                PointerParamEffectSummary& current =
-                                    getParamEffect(*currentSummary, *obj.param);
-                                addPointerSlotWriteEffect(current, mappedSlotOffset,
-                                                          slotWrite.writeSizeBytes,
-                                                          slotWrite.pointeeOffset);
+                                if (slotWrite.vaList)
+                                {
+                                    noteVaListWrite(tracked, CB, *obj.param, true, mappedSlotOffset,
+                                                    slotWrite.pointeeOffset,
+                                                    slotWrite.writeSizeBytes);
+                                }
+                                else
+                                {
+                                    addPointerSlotWriteEffect(
+                                        getParamEffect(*currentSummary, *obj.param),
+                                        mappedSlotOffset, slotWrite.writeSizeBytes,
+                                        slotWrite.pointeeOffset, false);
+                                }
                             }
                         }
                     }
@@ -3322,27 +3449,42 @@ namespace ctrace::stack::analysis
                 bool writeWasUnknown = false;
                 if (hasConstOffset)
                 {
-                    for (const ByteRange& wr : effect->writeRanges)
+                    // The va_list bytes that the callee writes on every path to its return are,
+                    // for this function, written where the call is made: noted with its block.
+                    const auto applyWrites = [&](const RangeSet& writes, bool vaList)
                     {
-                        std::uint64_t mappedBegin = saturatingAdd(baseOffset, wr.begin);
-                        std::uint64_t mappedEnd = saturatingAdd(baseOffset, wr.end);
-                        std::uint64_t clippedBegin = 0;
-                        std::uint64_t clippedEnd = 0;
-                        if (!clipRangeToObject(obj, mappedBegin, mappedEnd, clippedBegin,
-                                               clippedEnd))
+                        for (const ByteRange& wr : writes)
                         {
-                            continue;
-                        }
-                        addRange(initialized[objectIdx], clippedBegin, clippedEnd);
-                        wroteSomething = true;
+                            std::uint64_t mappedBegin = saturatingAdd(baseOffset, wr.begin);
+                            std::uint64_t mappedEnd = saturatingAdd(baseOffset, wr.end);
+                            std::uint64_t clippedBegin = 0;
+                            std::uint64_t clippedEnd = 0;
+                            if (!clipRangeToObject(obj, mappedBegin, mappedEnd, clippedBegin,
+                                                   clippedEnd))
+                            {
+                                continue;
+                            }
+                            addRange(initialized[objectIdx], clippedBegin, clippedEnd);
+                            wroteSomething = true;
 
-                        if (currentSummary && isParamObject(obj) && obj.param)
-                        {
-                            PointerParamEffectSummary& current =
-                                getParamEffect(*currentSummary, *obj.param);
-                            addRange(current.writeRanges, clippedBegin, clippedEnd);
+                            if (currentSummary && isParamObject(obj) && obj.param)
+                            {
+                                if (vaList)
+                                {
+                                    noteVaListWrite(tracked, CB, *obj.param, false, 0, clippedBegin,
+                                                    clippedEnd - clippedBegin);
+                                }
+                                else
+                                {
+                                    addRange(
+                                        getParamEffect(*currentSummary, *obj.param).writeRanges,
+                                        clippedBegin, clippedEnd);
+                                }
+                            }
                         }
-                    }
+                    };
+                    applyWrites(effect->writeRanges, false);
+                    applyWrites(effect->vaListWriteRanges, true);
 
                     if (effect->hasUnknownWrite)
                     {
@@ -3352,7 +3494,8 @@ namespace ctrace::stack::analysis
                 }
                 else
                 {
-                    if (effect->hasUnknownWrite || !effect->writeRanges.empty())
+                    if (effect->hasUnknownWrite || !effect->writeRanges.empty() ||
+                        !effect->vaListWriteRanges.empty())
                     {
                         wroteSomething = true;
                         writeWasUnknown = true;
@@ -3533,8 +3676,8 @@ namespace ctrace::stack::analysis
         // va_copy copies the bytes between the fields of the va_list at `source`, the reserved
         // bytes of 32-bit PowerPC, as they are: those of `destination` hold a value where those
         // of the source do.
-        static void copyVaListGaps(const llvm::Value* destination, const llvm::Value* source,
-                                   llvm::ArrayRef<VaListField> fields,
+        static void copyVaListGaps(const llvm::Instruction& copy, const llvm::Value* destination,
+                                   const llvm::Value* source, llvm::ArrayRef<VaListField> fields,
                                    const TrackedObjectContext& tracked, const llvm::DataLayout& DL,
                                    InitRangeState& initialized, llvm::BitVector* writeSeen,
                                    FunctionSummary* currentSummary)
@@ -3556,7 +3699,8 @@ namespace ctrace::stack::analysis
                                              from.begin + gapBegin, from.begin + gapEnd))
                 {
                     markKnownWriteOnPointerOperand(destination, tracked, DL, initialized, writeSeen,
-                                                   currentSummary, gapEnd - gapBegin, gapBegin);
+                                                   currentSummary, gapEnd - gapBegin, gapBegin,
+                                                   &copy);
                 }
             }
         }
@@ -3728,13 +3872,14 @@ namespace ctrace::stack::analysis
                     {
                         noteReadOfVaList(I, II->getArgOperand(1), fields, tracked, DL, initialized,
                                          readBeforeInitSeen, currentSummary, emittedIssues);
-                        copyVaListGaps(list, II->getArgOperand(1), fields, tracked, DL, initialized,
-                                       writeSeen, currentSummary);
+                        copyVaListGaps(I, list, II->getArgOperand(1), fields, tracked, DL,
+                                       initialized, writeSeen, currentSummary);
                     }
                     for (const VaListField& field : fields)
                     {
                         markKnownWriteOnPointerOperand(list, tracked, DL, initialized, writeSeen,
-                                                       currentSummary, field.size, field.offset);
+                                                       currentSummary, field.size, field.offset,
+                                                       &I);
                     }
                     return;
                 }
@@ -4172,6 +4317,8 @@ namespace ctrace::stack::analysis
 
             if (outSummary)
             {
+                std::vector<PendingVaListWrite> vaListWrites;
+                tracked.vaListWrites = &vaListWrites;
                 for (const llvm::BasicBlock& BB : F)
                 {
                     if (!reachable.lookup(&BB))
@@ -4185,6 +4332,7 @@ namespace ctrace::stack::analysis
                                             nullptr, outSummary, nullptr);
                     }
                 }
+                keepVaListWritesMadeOnEveryPath(F, vaListWrites, *outSummary);
                 if (!converged)
                 {
                     downgradeWriteClaims(*outSummary);
@@ -4438,10 +4586,12 @@ namespace ctrace::stack::analysis
                     addRange(dst.readBeforeWriteRanges, rr.begin, rr.end);
                 for (const UninitializedSummaryRange& wr : src.writeRanges)
                     addRange(dst.writeRanges, wr.begin, wr.end);
+                for (const UninitializedSummaryRange& wr : src.vaListWriteRanges)
+                    addRange(dst.vaListWriteRanges, wr.begin, wr.end);
                 for (const UninitializedSummaryPointerSlotWrite& slotWrite : src.pointerSlotWrites)
                 {
                     addPointerSlotWriteEffect(dst, slotWrite.slotOffset, slotWrite.writeSizeBytes,
-                                              slotWrite.pointeeOffset);
+                                              slotWrite.pointeeOffset, slotWrite.vaList);
                 }
                 dst.hasUnknownReadBeforeWrite = src.hasUnknownReadBeforeWrite;
                 dst.hasUnknownWrite = src.hasUnknownWrite;
@@ -4471,11 +4621,17 @@ namespace ctrace::stack::analysis
                 {
                     exported.writeRanges.push_back({wr.begin, wr.end});
                 }
+                exported.vaListWriteRanges.reserve(effect.vaListWriteRanges.size());
+                for (const ByteRange& wr : effect.vaListWriteRanges)
+                {
+                    exported.vaListWriteRanges.push_back({wr.begin, wr.end});
+                }
                 exported.pointerSlotWrites.reserve(effect.pointerSlotWrites.size());
                 for (const PointerSlotWriteEffect& slotWrite : effect.pointerSlotWrites)
                 {
                     exported.pointerSlotWrites.push_back(
-                        {slotWrite.slotOffset, slotWrite.writeSizeBytes, slotWrite.pointeeOffset});
+                        {slotWrite.slotOffset, slotWrite.writeSizeBytes, slotWrite.pointeeOffset,
+                         slotWrite.vaList});
                 }
                 exported.hasUnknownReadBeforeWrite = effect.hasUnknownReadBeforeWrite;
                 exported.hasUnknownWrite = effect.hasUnknownWrite;
@@ -4491,7 +4647,8 @@ namespace ctrace::stack::analysis
                 const UninitializedSummaryParamEffect& tail = out.paramEffects.back();
                 if (tail.hasUnknownReadBeforeWrite || tail.hasUnknownWrite ||
                     tail.hasWriteSizedByParam || !tail.readBeforeWriteRanges.empty() ||
-                    !tail.writeRanges.empty() || !tail.pointerSlotWrites.empty())
+                    !tail.writeRanges.empty() || !tail.vaListWriteRanges.empty() ||
+                    !tail.pointerSlotWrites.empty())
                 {
                     break;
                 }
@@ -4550,7 +4707,8 @@ namespace ctrace::stack::analysis
         {
             return !effect.hasUnknownReadBeforeWrite && !effect.hasUnknownWrite &&
                    !effect.hasWriteSizedByParam && effect.readBeforeWriteRanges.empty() &&
-                   effect.writeRanges.empty() && effect.pointerSlotWrites.empty();
+                   effect.writeRanges.empty() && effect.vaListWriteRanges.empty() &&
+                   effect.pointerSlotWrites.empty();
         }
 
         static std::size_t effectivePublicParamEffectCount(const UninitializedSummaryFunction& fn)
@@ -4589,7 +4747,7 @@ namespace ctrace::stack::analysis
             {
                 if (lhs[i].slotOffset != rhs[i].slotOffset ||
                     lhs[i].writeSizeBytes != rhs[i].writeSizeBytes ||
-                    lhs[i].pointeeOffset != rhs[i].pointeeOffset)
+                    lhs[i].pointeeOffset != rhs[i].pointeeOffset || lhs[i].vaList != rhs[i].vaList)
                 {
                     return false;
                 }
@@ -4606,6 +4764,7 @@ namespace ctrace::stack::analysis
                    lhs.writeSizeParam == rhs.writeSizeParam &&
                    rangesEqual(lhs.readBeforeWriteRanges, rhs.readBeforeWriteRanges) &&
                    rangesEqual(lhs.writeRanges, rhs.writeRanges) &&
+                   rangesEqual(lhs.vaListWriteRanges, rhs.vaListWriteRanges) &&
                    pointerSlotWritesEqual(lhs.pointerSlotWrites, rhs.pointerSlotWrites);
         }
 
@@ -4634,6 +4793,8 @@ namespace ctrace::stack::analysis
                 changed |= addPublicRange(dst.readBeforeWriteRanges, rr.begin, rr.end);
             for (const UninitializedSummaryRange& wr : src.writeRanges)
                 changed |= addPublicRange(dst.writeRanges, wr.begin, wr.end);
+            for (const UninitializedSummaryRange& wr : src.vaListWriteRanges)
+                changed |= addPublicRange(dst.vaListWriteRanges, wr.begin, wr.end);
             for (const UninitializedSummaryPointerSlotWrite& slotWrite : src.pointerSlotWrites)
             {
                 auto it =
@@ -4642,7 +4803,8 @@ namespace ctrace::stack::analysis
                                  {
                                      return existing.slotOffset == slotWrite.slotOffset &&
                                             existing.writeSizeBytes == slotWrite.writeSizeBytes &&
-                                            existing.pointeeOffset == slotWrite.pointeeOffset;
+                                            existing.pointeeOffset == slotWrite.pointeeOffset &&
+                                            existing.vaList == slotWrite.vaList;
                                  });
                 if (it == dst.pointerSlotWrites.end())
                 {
