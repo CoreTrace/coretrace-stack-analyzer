@@ -1576,6 +1576,131 @@ copy:
         return report.failures == 0;
     }
 
+    /// A function that copies through the pointer that a structure holds writes the va_list
+    /// that this pointer designates when it is called. After the caller's last store there, a
+    /// call given the structure that may store another pointer there, because its summary writes
+    /// these bytes or because no summary describes it, leaves the va_list stored before without a
+    /// known value; a call whose summary writes only another field keeps it, and so does a
+    /// memset of a known length that writes other bytes, as the padding of the structure. A
+    /// function that
+    /// stores its own pointer in the structure that its caller gave, then calls the copier,
+    /// writes its own va_list, not its caller's. In one module and in another one given its
+    /// summaries.
+    bool testUninitializedHeldPointerIsTheOneAtTheCall(TestReport& report)
+    {
+        using namespace ctrace::stack::analysis;
+        const std::string header = "target datalayout = \"e-m:o-i64:64-i128:128-n32:64-S128\"\n"
+                                   "target triple = \"arm64-apple-macosx15.0.0\"\n";
+        const std::string callees = R"IR(
+declare void @llvm.va_copy.p0(ptr, ptr)
+declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
+declare void @unknown(ptr)
+
+define void @set_target(ptr %holder, ptr %fresh) {
+  store ptr %fresh, ptr %holder
+  ret void
+}
+
+define void @set_flags(ptr %holder) {
+  %flags = getelementptr inbounds i8, ptr %holder, i64 8
+  store i32 1, ptr %flags
+  ret void
+}
+
+define void @copies_through_holder(ptr %holder, ptr %from) {
+  %target = load ptr, ptr %holder
+  call void @llvm.va_copy.p0(ptr %target, ptr %from)
+  ret void
+}
+
+define void @sets_flags_then_copies(ptr %holder, ptr %from) {
+  call void @set_flags(ptr %holder)
+  %target = load ptr, ptr %holder
+  call void @llvm.va_copy.p0(ptr %target, ptr %from)
+  ret void
+}
+
+define void @stores_own_then_copies(ptr %holder, ptr %from) {
+  %own = alloca ptr
+  store ptr %own, ptr %holder
+  call void @copies_through_holder(ptr %holder, ptr %from)
+  ret void
+}
+)IR";
+        // Each reader stores %untouched in the structure, makes the calls of @calls, and reads
+        // %untouched.
+        const auto reader = [](const std::string& name, const std::string& calls)
+        {
+            return "define ptr @" + name +
+                   "(ptr %from) {\n"
+                   "  %untouched = alloca ptr\n  %fresh = alloca ptr\n"
+                   "  %holder = alloca { ptr, i32 }\n  store ptr null, ptr %fresh\n"
+                   "  store ptr %untouched, ptr %holder\n" +
+                   calls + "  %value = load ptr, ptr %untouched\n  ret ptr %value\n}\n";
+        };
+        const std::string copies = "  call void @copies_through_holder(ptr %holder, ptr %from)\n";
+        const std::string readers =
+            reader("reads_after_copy", copies) +
+            reader("reads_after_retarget_then_copy",
+                   "  call void @set_target(ptr %holder, ptr %fresh)\n" + copies) +
+            reader("reads_after_unknown_then_copy",
+                   "  call void @unknown(ptr %holder)\n" + copies) +
+            reader("reads_after_flags_then_copy",
+                   "  call void @set_flags(ptr %holder)\n" + copies) +
+            reader("reads_after_copy_behind_flags",
+                   "  call void @sets_flags_then_copies(ptr %holder, ptr %from)\n") +
+            reader("reads_after_copy_into_own",
+                   "  call void @stores_own_then_copies(ptr %holder, ptr %from)\n") +
+            reader("reads_after_padding_set_then_copy",
+                   "  %padding = getelementptr inbounds i8, ptr %holder, i64 12\n"
+                   "  call void @llvm.memset.p0.i64(ptr %padding, i8 0, i64 4, i1 false)\n" +
+                       copies) +
+            reader("reads_after_target_set_to_zero_then_copy",
+                   "  call void @llvm.memset.p0.i64(ptr %holder, i8 0, i64 8, i1 false)\n" +
+                       copies);
+        const std::string declarations = "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)\n"
+                                         "declare void @unknown(ptr)\n"
+                                         "declare void @set_target(ptr, ptr)\n"
+                                         "declare void @set_flags(ptr)\n"
+                                         "declare void @copies_through_holder(ptr, ptr)\n"
+                                         "declare void @sets_flags_then_copies(ptr, ptr)\n"
+                                         "declare void @stores_own_then_copies(ptr, ptr)\n";
+        const std::set<std::string> expected{
+            "reads_after_retarget_then_copy", "reads_after_target_set_to_zero_then_copy",
+            "reads_after_unknown_then_copy", "reads_after_copy_into_own"};
+
+        const auto sameModule = uninitializedReadsIn(header + callees + readers);
+        report.expect(sameModule && *sameModule == expected,
+                      "Held pointer at the call: in one module, the copy goes where the pointer "
+                      "points when the copier is called");
+
+        llvm::LLVMContext context;
+        llvm::SMDiagnostic error;
+        const std::unique_ptr<llvm::Module> definitions =
+            llvm::parseAssemblyString(header + callees, error, context);
+        const std::unique_ptr<llvm::Module> uses =
+            llvm::parseAssemblyString(header + declarations + readers, error, context);
+        if (!definitions || !uses)
+        {
+            report.expect(false, "Held pointer at the call: the IR of the two modules does not "
+                                 "parse");
+            return false;
+        }
+        const auto analyzeAll = [](const llvm::Function&) { return true; };
+        const UninitializedSummaryIndex index = buildUninitializedSummaryIndex(
+            *definitions, analyzeAll, static_cast<const UninitializedSummaryIndex*>(nullptr));
+        std::set<std::string> acrossModules;
+        for (const UninitializedLocalReadIssue& issue :
+             analyzeUninitializedLocalReads(*uses, analyzeAll, &index))
+        {
+            acrossModules.insert(issue.funcName);
+        }
+        report.expect(acrossModules == expected,
+                      "Held pointer at the call: across modules, the copy goes where the pointer "
+                      "points when the copier is called");
+        return report.failures == 0;
+    }
+
     bool testUninitializedSummaryKeysAreLinkerSymbols(const std::filesystem::path& repoRoot,
                                                       TestReport& report)
     {
@@ -4855,6 +4980,7 @@ int main(int argc, char** argv)
     (void)testUninitializedSummaryKeepsPointeeOffsets(report);
     (void)testUninitializedVaListCopyCountsWhenMadeBeforeEveryReturn(report);
     (void)testUninitializedHeldPointerWriteGoesWhereThePointerPoints(report);
+    (void)testUninitializedHeldPointerIsTheOneAtTheCall(report);
     (void)testUninitializedIncompleteSummaries(repoRoot, report);
     (void)testUninitializedIncompleteSummariesInOneFile(repoRoot, report);
     (void)testCrossTUDriverMarksUnconvergedCycles(report);
