@@ -1821,6 +1821,101 @@ define void @sets_target_then_copies(ptr %holder, ptr %fresh, ptr %from) {
         return report.failures == 0;
     }
 
+    /// A function that stores a value through the pointer that a structure of its caller holds
+    /// writes, for that caller, the bytes of the stored value where the pointer points when it
+    /// is called, also at a constant offset past it: the variable that the caller stored there
+    /// has them, the other bytes of the variable do not, and after a call that stores another
+    /// pointer in the structure, the variable stored there before does not either. In one
+    /// module and in another one given its summaries.
+    bool testUninitializedStoreThroughHeldPointerWritesForTheCaller(TestReport& report)
+    {
+        using namespace ctrace::stack::analysis;
+        const std::string header = "target datalayout = \"e-m:o-i64:64-i128:128-n32:64-S128\"\n"
+                                   "target triple = \"arm64-apple-macosx15.0.0\"\n";
+        const std::string callees = R"IR(
+define void @fills_target(ptr %holder) {
+  %target = load ptr, ptr %holder
+  store i32 1, ptr %target
+  ret void
+}
+
+define void @fills_second(ptr %holder) {
+  %target = load ptr, ptr %holder
+  %second = getelementptr inbounds i8, ptr %target, i64 4
+  store i32 1, ptr %second
+  ret void
+}
+
+define void @set_target(ptr %holder, ptr %fresh) {
+  store ptr %fresh, ptr %holder
+  ret void
+}
+)IR";
+        // Each reader stores %untouched in the structure, makes the calls of @calls, and reads
+        // the four bytes at @readOffset in %@read; %fresh is given a value first unless it is
+        // the one read.
+        const auto reader = [](const std::string& name, const std::string& calls,
+                               const std::string& read, int readOffset)
+        {
+            const std::string given =
+                read == "fresh" ? "  store i64 0, ptr %untouched\n" : "  store i64 0, ptr %fresh\n";
+            return "define i32 @" + name +
+                   "() {\n"
+                   "  %untouched = alloca [2 x i32]\n  %fresh = alloca [2 x i32]\n"
+                   "  %holder = alloca ptr\n" +
+                   given + "  store ptr %untouched, ptr %holder\n" + calls +
+                   "  %at = getelementptr inbounds i8, ptr %" + read + ", i64 " +
+                   std::to_string(readOffset) +
+                   "\n  %value = load i32, ptr %at\n  ret i32 %value\n}\n";
+        };
+        const std::string retarget = "  call void @set_target(ptr %holder, ptr %fresh)\n";
+        const std::string readers =
+            reader("reads_filled", "  call void @fills_target(ptr %holder)\n", "untouched", 0) +
+            reader("reads_past_filled", "  call void @fills_target(ptr %holder)\n", "untouched",
+                   4) +
+            reader("reads_second_filled", "  call void @fills_second(ptr %holder)\n", "untouched",
+                   4) +
+            reader("reads_old_after_retarget",
+                   retarget + "  call void @fills_target(ptr %holder)\n", "untouched", 0) +
+            reader("reads_new_after_retarget",
+                   retarget + "  call void @fills_target(ptr %holder)\n", "fresh", 0);
+        const std::string declarations = "declare void @fills_target(ptr)\n"
+                                         "declare void @fills_second(ptr)\n"
+                                         "declare void @set_target(ptr, ptr)\n";
+        const std::set<std::string> expected{"reads_past_filled", "reads_old_after_retarget"};
+
+        const auto sameModule = uninitializedReadsIn(header + callees + readers);
+        report.expect(sameModule && *sameModule == expected,
+                      "Store through a held pointer: in one module, the caller's variable has the "
+                      "stored bytes");
+
+        llvm::LLVMContext context;
+        llvm::SMDiagnostic error;
+        const std::unique_ptr<llvm::Module> definitions =
+            llvm::parseAssemblyString(header + callees, error, context);
+        const std::unique_ptr<llvm::Module> uses =
+            llvm::parseAssemblyString(header + declarations + readers, error, context);
+        if (!definitions || !uses)
+        {
+            report.expect(false, "Store through a held pointer: the IR of the two modules does "
+                                 "not parse");
+            return false;
+        }
+        const auto analyzeAll = [](const llvm::Function&) { return true; };
+        const UninitializedSummaryIndex index = buildUninitializedSummaryIndex(
+            *definitions, analyzeAll, static_cast<const UninitializedSummaryIndex*>(nullptr));
+        std::set<std::string> acrossModules;
+        for (const UninitializedLocalReadIssue& issue :
+             analyzeUninitializedLocalReads(*uses, analyzeAll, &index))
+        {
+            acrossModules.insert(issue.funcName);
+        }
+        report.expect(acrossModules == expected,
+                      "Store through a held pointer: across modules, the caller's variable has "
+                      "the stored bytes");
+        return report.failures == 0;
+    }
+
     bool testUninitializedSummaryKeysAreLinkerSymbols(const std::filesystem::path& repoRoot,
                                                       TestReport& report)
     {
@@ -5102,6 +5197,7 @@ int main(int argc, char** argv)
     (void)testUninitializedHeldPointerWriteGoesWhereThePointerPoints(report);
     (void)testUninitializedHeldPointerIsTheOneAtTheCall(report);
     (void)testUninitializedSummaryKeepsThePointerLeftInASlot(report);
+    (void)testUninitializedStoreThroughHeldPointerWritesForTheCaller(report);
     (void)testUninitializedIncompleteSummaries(repoRoot, report);
     (void)testUninitializedIncompleteSummariesInOneFile(repoRoot, report);
     (void)testCrossTUDriverMarksUnconvergedCycles(report);
