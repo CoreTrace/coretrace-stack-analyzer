@@ -79,6 +79,12 @@ Notable changes are grouped by release. See [all releases](https://github.com/Co
   write of the variable it points to, as a call that writes through that pointer already did.
   Reading the variable after the call was reported as read before its initialization, unless the
   call was inlined.
+- The uninitialized-variable analysis reports a read of a variable once for each location that the
+  debug information gives it. A read that the compiler turns into several loads at one location
+  was reported once for each load, with the same text: three times for a `va_arg` that reads a
+  `va_list` without a value on x86_64 Linux, which loads the offset of the next register, then the
+  register save area or the area of the arguments on the stack. Reads at the same line and column
+  of two headers, or of two calls inlined at different places, are still reported apart.
 - `scripts/ci/run_code_analysis.py` gives `--jobs=1` to each analyzer when it runs one on every
   processor. Each of them used to choose its own number of threads, as if it had every processor
   to itself. A `--jobs` or a `--config` passed through `--analyzer-arg` keeps the caller's
