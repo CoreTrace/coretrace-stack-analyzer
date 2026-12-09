@@ -234,3 +234,23 @@ int reads_new_target(int copy, ...)
     va_end(arguments);
     return value;
 }
+
+// at line 88, column 17
+// [ !!Warn ] potential read of uninitialized local variable 'destination'
+// ↳ this load may execute before any definite initialization on all control-flow paths
+
+// at line 112, column 17
+// [ !!Warn ] potential read of uninitialized local variable 'destination'
+// ↳ this load may execute before any definite initialization on all control-flow paths
+
+// at line 135, column 17
+// [ !!Warn ] potential read of uninitialized local variable 'destination'
+// ↳ this load may execute before any definite initialization on all control-flow paths
+
+// at line 159, column 17
+// [ !!Warn ] potential read of uninitialized local variable 'destination'
+// ↳ this load may execute before any definite initialization on all control-flow paths
+
+// at line 216, column 17
+// [ !!Warn ] potential read of uninitialized local variable 'untouched'
+// ↳ this load may execute before any definite initialization on all control-flow paths
