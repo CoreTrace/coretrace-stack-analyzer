@@ -75,6 +75,10 @@ Notable changes are grouped by release. See [all releases](https://github.com/Co
   one analyzed with it: after a call to it, the variable that its caller gave is the one written
   through that field, where it was reported as never initialized or as read before its
   initialization.
+- A store through the pointer that a structure of the caller holds counts, for the caller, as a
+  write of the variable it points to, as a call that writes through that pointer already did.
+  Reading the variable after the call was reported as read before its initialization, unless the
+  call was inlined.
 - `scripts/ci/run_code_analysis.py` gives `--jobs=1` to each analyzer when it runs one on every
   processor. Each of them used to choose its own number of threads, as if it had every processor
   to itself. A `--jobs` or a `--config` passed through `--analyzer-arg` keeps the caller's
