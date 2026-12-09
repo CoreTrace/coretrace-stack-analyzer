@@ -4,10 +4,11 @@ Notable changes are grouped by release. See [all releases](https://github.com/Co
 
 ## Unreleased
 
-- `ConstParameterNotModified` leaves a `va_list` parameter as it is. It suggested `const char *`
-  on arm64 macOS, where a `va_list` is a pointer, and `const __va_list_tag *` on x86_64 Linux,
-  where it is an array that a parameter turns into a pointer: neither type is a `va_list`, and
-  `va_copy` refuses a pointer to const. A typedef of another pointer type keeps the suggestion.
+- `ConstParameterNotModified` leaves a `va_list` parameter as it is. It suggested `const char *` on
+  arm64 macOS, where a `va_list` is a pointer, and `const __va_list_tag *` on x86_64 Linux, where
+  it is an array that a parameter turns into a pointer: neither type is a `va_list`, and `va_copy`
+  refuses a pointer to const. A typedef of another pointer type keeps the suggestion, and so does a
+  type of the program that is only named `va_list`, such as a C++ alias in a namespace.
 - The uninitialized-variable analysis counts a call to `snprintf` or `vsnprintf` as a write of
   its destination (#293). A buffer that only such a call filled was reported as "never
   initialized", in the function that makes the call and in the callers of a function that passes
