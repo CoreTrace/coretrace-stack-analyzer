@@ -64,6 +64,17 @@ Notable changes are grouped by release. See [all releases](https://github.com/Co
   `va_list` that this pointer designates when the copy is made: when the function stores another
   pointer there first, the read of the `va_list` that the caller gave is still reported, and the
   other one counts as written.
+- A function that writes through the pointer that a structure of its caller holds writes where that
+  pointer points when the function is called (#298). After the caller's last store there, a call
+  given the structure that may store another pointer there, because its summary writes these bytes
+  or because no summary describes it, leaves the variable stored there before without a known value:
+  reading it is reported, where that variable counted as written. A call whose summary writes other
+  bytes of the structure, or a `memset` of a known length over other bytes, leaves the pointer as it
+  was. A function that leaves the value of one of its parameters in a field of what another one
+  points to, on every path to its return, keeps that in its summary, in the same file or in another
+  one analyzed with it: after a call to it, the variable that its caller gave is the one written
+  through that field, where it was reported as never initialized or as read before its
+  initialization.
 - `scripts/ci/run_code_analysis.py` gives `--jobs=1` to each analyzer when it runs one on every
   processor. Each of them used to choose its own number of threads, as if it had every processor
   to itself. A `--jobs` or a `--config` passed through `--analyzer-arg` keeps the caller's
