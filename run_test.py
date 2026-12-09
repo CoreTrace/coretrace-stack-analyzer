@@ -3145,6 +3145,43 @@ def check_uninitialized_va_list_holder_cross_tu() -> bool:
     return reads and never_initialized
 
 
+# The callers that read their va_list after a copy that a path to the return skips.
+_VA_LIST_MAYBE_COPIED = [
+    "reads_maybe_held",
+    "reads_maybe_held_through_call",
+    "reads_maybe_into",
+    "reads_maybe_through_call",
+]
+
+
+def check_uninitialized_va_list_conditional_copy() -> bool:
+    """
+    A va_copy that a path to the return skips leaves the caller's va_list without a value on
+    that path, whether the function copies through a pointer that a structure holds, directly,
+    or through a call it makes on one path only: the va_arg that reads it is reported. A copy
+    made on every path to the return, in one block or on each branch of a test, initializes it,
+    and nothing is reported.
+    """
+    title = "a va_list that a function copies on one path or on every path to its return"
+    reads = _check_cross_tu_rule(
+        f"{title}, reads",
+        "uninitialized-variable",
+        "uninitialized-local-va-list-",
+        "UninitializedLocalRead",
+        [("same file", ["conditional-copy.c"], _VA_LIST_MAYBE_COPIED)],
+        [],
+    )
+    never_initialized = _check_cross_tu_rule(
+        f"{title}, variables never initialized",
+        "uninitialized-variable",
+        "uninitialized-local-va-list-",
+        "UninitializedLocalVariable",
+        [("same file", ["conditional-copy.c"], [])],
+        [],
+    )
+    return reads and never_initialized
+
+
 def check_const_param_cross_tu() -> bool:
     """
     #157: a pointer passed only to a function defined in another file, whose parameter points to
@@ -6637,6 +6674,7 @@ def main() -> int:
         check_uninitialized_va_list_on_targets,
         check_uninitialized_va_list_cross_tu,
         check_uninitialized_va_list_holder_cross_tu,
+        check_uninitialized_va_list_conditional_copy,
         check_uninitialized_snprintf_cross_tu,
         check_uninitialized_snprintf_sized_cross_tu,
         check_uninitialized_snprintf_promoted_size,
