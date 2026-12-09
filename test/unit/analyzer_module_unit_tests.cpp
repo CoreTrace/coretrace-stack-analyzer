@@ -1916,6 +1916,143 @@ define void @set_target(ptr %holder, ptr %fresh) {
         return report.failures == 0;
     }
 
+    /// A read written once in the source may be several loads at one place: va_arg on x86_64
+    /// Linux loads the offset of the next register, then the register save area or the area of
+    /// the arguments on the stack. A va_list that nothing started is reported once there, not
+    /// once per load. Two reads at two places, two variables read at one place, and two reads at
+    /// the same line and column of two headers or of two inlined calls are each reported.
+    bool testUninitializedReadIsReportedOncePerPlace(TestReport& report)
+    {
+        using namespace ctrace::stack::analysis;
+        llvm::LLVMContext context;
+        llvm::SMDiagnostic error;
+        const std::unique_ptr<llvm::Module> module = llvm::parseAssemblyString(R"IR(
+target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-unknown-linux-gnu"
+%struct.__va_list_tag = type { i32, i32, ptr, ptr }
+
+define i32 @reads_never_started() !dbg !4 {
+entry:
+  %list = alloca [1 x %struct.__va_list_tag], align 16
+  %tag = getelementptr inbounds [1 x %struct.__va_list_tag], ptr %list, i64 0, i64 0
+  %gp_offset_p = getelementptr inbounds %struct.__va_list_tag, ptr %tag, i32 0, i32 0
+  %gp_offset = load i32, ptr %gp_offset_p, align 16, !dbg !7
+  %fits_in_gp = icmp ule i32 %gp_offset, 40
+  br i1 %fits_in_gp, label %in_reg, label %in_mem
+
+in_reg:
+  %reg_save_area_p = getelementptr inbounds %struct.__va_list_tag, ptr %tag, i32 0, i32 3
+  %reg_save_area = load ptr, ptr %reg_save_area_p, align 16, !dbg !7
+  %in_reg_address = getelementptr i8, ptr %reg_save_area, i32 %gp_offset
+  br label %end
+
+in_mem:
+  %overflow_arg_area_p = getelementptr inbounds %struct.__va_list_tag, ptr %tag, i32 0, i32 2
+  %overflow_arg_area = load ptr, ptr %overflow_arg_area_p, align 8, !dbg !7
+  br label %end
+
+end:
+  %address = phi ptr [ %in_reg_address, %in_reg ], [ %overflow_arg_area, %in_mem ]
+  %value = load i32, ptr %address, align 4
+  ret i32 %value
+}
+
+define i32 @reads_at_two_places() !dbg !8 {
+  %count = alloca i32
+  %first = load i32, ptr %count, !dbg !9
+  %second = load i32, ptr %count, !dbg !10
+  %sum = add i32 %first, %second
+  ret i32 %sum
+}
+
+define i32 @reads_two_variables_at_one_place() !dbg !11 {
+  %left = alloca i32
+  %right = alloca i32
+  %first = load i32, ptr %left, !dbg !12
+  %second = load i32, ptr %right, !dbg !12
+  %sum = add i32 %first, %second
+  ret i32 %sum
+}
+
+define i32 @reads_in_two_headers(i32 %choice) !dbg !13 {
+entry:
+  %value = alloca i32
+  %is_left = icmp eq i32 %choice, 0
+  br i1 %is_left, label %left, label %right
+
+left:
+  %from_left = load i32, ptr %value, !dbg !16
+  ret i32 %from_left
+
+right:
+  %from_right = load i32, ptr %value, !dbg !19
+  ret i32 %from_right
+}
+
+define i32 @reads_in_two_inlined_calls() !dbg !20 {
+  %count = alloca i32
+  %first = load i32, ptr %count, !dbg !23
+  %second = load i32, ptr %count, !dbg !25
+  %sum = add i32 %first, %second
+  ret i32 %sum
+}
+
+!llvm.dbg.cu = !{!0}
+!llvm.module.flags = !{!2, !3}
+!0 = distinct !DICompileUnit(language: DW_LANG_C11, file: !1, emissionKind: FullDebug)
+!1 = !DIFile(filename: "places.c", directory: "/")
+!2 = !{i32 7, !"Dwarf Version", i32 5}
+!3 = !{i32 2, !"Debug Info Version", i32 3}
+!4 = distinct !DISubprogram(name: "reads_never_started", scope: !1, file: !1, line: 1, type: !5, scopeLine: 1, spFlags: DISPFlagDefinition, unit: !0)
+!5 = !DISubroutineType(types: !6)
+!6 = !{}
+!7 = !DILocation(line: 4, column: 12, scope: !4)
+!8 = distinct !DISubprogram(name: "reads_at_two_places", scope: !1, file: !1, line: 7, type: !5, scopeLine: 7, spFlags: DISPFlagDefinition, unit: !0)
+!9 = !DILocation(line: 10, column: 12, scope: !8)
+!10 = !DILocation(line: 11, column: 12, scope: !8)
+!11 = distinct !DISubprogram(name: "reads_two_variables_at_one_place", scope: !1, file: !1, line: 14, type: !5, scopeLine: 14, spFlags: DISPFlagDefinition, unit: !0)
+!12 = !DILocation(line: 17, column: 12, scope: !11)
+!13 = distinct !DISubprogram(name: "reads_in_two_headers", scope: !1, file: !1, line: 20, type: !5, scopeLine: 20, spFlags: DISPFlagDefinition, unit: !0)
+!14 = !DIFile(filename: "left.h", directory: "/")
+!15 = !DILexicalBlockFile(scope: !13, file: !14, discriminator: 0)
+!16 = !DILocation(line: 1, column: 25, scope: !15)
+!17 = !DIFile(filename: "right.h", directory: "/")
+!18 = !DILexicalBlockFile(scope: !13, file: !17, discriminator: 0)
+!19 = !DILocation(line: 1, column: 25, scope: !18)
+!20 = distinct !DISubprogram(name: "reads_in_two_inlined_calls", scope: !1, file: !1, line: 30, type: !5, scopeLine: 30, spFlags: DISPFlagDefinition, unit: !0)
+!21 = distinct !DISubprogram(name: "get", scope: !1, file: !1, line: 26, type: !5, scopeLine: 26, spFlags: DISPFlagDefinition, unit: !0)
+!22 = !DILocation(line: 32, column: 12, scope: !20)
+!23 = !DILocation(line: 27, column: 12, scope: !21, inlinedAt: !22)
+!24 = !DILocation(line: 32, column: 25, scope: !20)
+!25 = !DILocation(line: 27, column: 12, scope: !21, inlinedAt: !24)
+)IR",
+                                                                               error, context);
+        if (!module)
+        {
+            report.expect(false, "Reads once per place: the IR does not parse");
+            return false;
+        }
+        std::map<std::string, std::vector<std::string>> reported;
+        for (const UninitializedLocalReadIssue& issue : analyzeUninitializedLocalReads(
+                 *module, [](const llvm::Function&) { return true; }, nullptr))
+        {
+            reported[issue.funcName].push_back(issue.varName);
+        }
+        for (auto& entry : reported)
+            std::sort(entry.second.begin(), entry.second.end());
+        const std::map<std::string, std::vector<std::string>> expected{
+            {"reads_never_started", {"list"}},
+            {"reads_at_two_places", {"count", "count"}},
+            {"reads_two_variables_at_one_place", {"left", "right"}},
+            {"reads_in_two_headers", {"value", "value"}},
+            {"reads_in_two_inlined_calls", {"count", "count"}},
+        };
+        report.expect(reported == expected,
+                      "Reads once per place: the loads of one va_arg give one report; two places, "
+                      "two variables, two headers or two inlined calls give two");
+        return report.failures == 0;
+    }
+
     bool testUninitializedSummaryKeysAreLinkerSymbols(const std::filesystem::path& repoRoot,
                                                       TestReport& report)
     {
@@ -5198,6 +5335,7 @@ int main(int argc, char** argv)
     (void)testUninitializedHeldPointerIsTheOneAtTheCall(report);
     (void)testUninitializedSummaryKeepsThePointerLeftInASlot(report);
     (void)testUninitializedStoreThroughHeldPointerWritesForTheCaller(report);
+    (void)testUninitializedReadIsReportedOncePerPlace(report);
     (void)testUninitializedIncompleteSummaries(repoRoot, report);
     (void)testUninitializedIncompleteSummariesInOneFile(repoRoot, report);
     (void)testCrossTUDriverMarksUnconvergedCycles(report);
