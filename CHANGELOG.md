@@ -57,7 +57,10 @@ Notable changes are grouped by release. See [all releases](https://github.com/Co
   least, so the write never reaches the fields around it. `va_arg` and the source of `va_copy`
   count as reads of their `va_list`: one that runs before `va_start` is reported. A function that
   copies a `va_list` into the one of its caller keeps that in its summary, in the same file or in
-  another one analyzed with it, also through a pointer that the caller gives inside a structure.
+  another one analyzed with it, also through a pointer that the caller gives inside a structure,
+  when every path to its return makes the copy, in one block or on each branch of a test: after a
+  copy that a path skips, made by the function or by one it calls, the read of the caller's
+  `va_list` is still reported.
 - `scripts/ci/run_code_analysis.py` gives `--jobs=1` to each analyzer when it runs one on every
   processor. Each of them used to choose its own number of threads, as if it had every processor
   to itself. A `--jobs` or a `--config` passed through `--analyzer-arg` keeps the caller's
