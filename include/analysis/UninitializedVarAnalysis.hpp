@@ -44,6 +44,7 @@ namespace ctrace::stack::analysis
         std::uint64_t pointeeOffset = 0;  // Where the write starts in the pointee.
         // A va_start or va_copy, kept because it is made on every path to a return.
         bool vaList = false;
+        std::uint8_t reservedPadding[7] = {};
     };
 
     // The pointer that the function leaves, on every path to a return, in the slot at slotOffset
