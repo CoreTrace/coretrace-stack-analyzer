@@ -191,6 +191,8 @@ namespace ctrace::stack::analysis
             const llvm::BasicBlock* block = nullptr;
         };
 
+        struct CalleeSummaries;
+
         struct TrackedObjectContext
         {
             std::vector<TrackedMemoryObject> objects;
@@ -198,6 +200,7 @@ namespace ctrace::stack::analysis
             llvm::DenseMap<const llvm::Argument*, unsigned> paramIndex;
             // Set for the whole analysis of the function.
             const ValueFacts* values = nullptr;
+            const CalleeSummaries* callees = nullptr;
             // Set while the summary of the function is built: the va_list writes that it makes
             // for its callers, which the summary keeps only made on every path to a return.
             std::vector<PendingVaListWrite>* vaListWrites = nullptr;
@@ -1763,7 +1766,8 @@ namespace ctrace::stack::analysis
             None,
             // A store of a pointer over the whole slot.
             StoreOfPointer,
-            // A store over part of the slot or at an unknown offset, or a call given the object.
+            // A store over part of the slot or at an unknown offset, or a call that may write
+            // the slot through the object it is given.
             Other
         };
 
@@ -1799,28 +1803,74 @@ namespace ctrace::stack::analysis
             const auto* CB = llvm::dyn_cast<llvm::CallBase>(&I);
             if (!CB || CB->onlyReadsMemory() || llvm::isa<llvm::DbgInfoIntrinsic>(CB))
                 return SlotWrite::None;
-            for (const llvm::Use& arg : CB->args())
+            const std::uint64_t slotEnd = saturatingAdd(slotOffset, DL.getPointerSize());
+            // A memset, memcpy or memmove of a known length writes only those bytes: at -O0,
+            // the padding of a structure that its initializer sets to zero.
+            if (const auto* MI = llvm::dyn_cast<llvm::MemIntrinsic>(CB))
             {
-                if (arg->getType()->isPointerTy() &&
-                    resolveTrackedObjectBase(arg.get(), tracked, DL, writtenObject, offset,
-                                             hasConstOffset) &&
-                    writtenObject == objectIdx)
+                if (!resolveTrackedObjectBase(MI->getRawDest(), tracked, DL, writtenObject, offset,
+                                              hasConstOffset) ||
+                    writtenObject != objectIdx)
                 {
+                    return SlotWrite::None;
+                }
+                const auto* length = llvm::dyn_cast<llvm::ConstantInt>(MI->getLength());
+                if (!length || !hasConstOffset)
                     return SlotWrite::Other;
+                return offset < slotEnd &&
+                               slotOffset < saturatingAdd(offset, length->getZExtValue())
+                           ? SlotWrite::Other
+                           : SlotWrite::None;
+            }
+            // A function with a complete summary writes, through each of its parameters, only
+            // the bytes that the summary gives. Any other function may write the slot through the
+            // object it is given.
+            const llvm::Function* callee = directCallee(*CB);
+            const FunctionSummary* summary =
+                callee && tracked.callees ? findCalleeSummary(*callee, *tracked.callees) : nullptr;
+            if (summary && !summary->complete)
+                summary = nullptr;
+            for (unsigned argNo = 0; argNo < CB->arg_size(); ++argNo)
+            {
+                const llvm::Value* arg = CB->getArgOperand(argNo);
+                if (!arg->getType()->isPointerTy() || CB->onlyReadsMemory(argNo) ||
+                    !resolveTrackedObjectBase(arg, tracked, DL, writtenObject, offset,
+                                              hasConstOffset) ||
+                    writtenObject != objectIdx)
+                {
+                    continue;
+                }
+                if (!summary || !hasConstOffset || argNo >= callee->arg_size())
+                    return SlotWrite::Other;
+                if (argNo >= summary->paramEffects.size())
+                    continue;
+                const PointerParamEffectSummary& effect = summary->paramEffects[argNo];
+                if (effect.hasUnknownWrite || effect.hasWriteSizedByParam)
+                    return SlotWrite::Other;
+                for (const RangeSet* writes : {&effect.writeRanges, &effect.vaListWriteRanges})
+                {
+                    for (const ByteRange& write : *writes)
+                    {
+                        if (saturatingAdd(offset, write.begin) < slotEnd &&
+                            slotOffset < saturatingAdd(offset, write.end))
+                        {
+                            return SlotWrite::Other;
+                        }
+                    }
                 }
             }
             return SlotWrite::None;
         }
 
-        // The pointer that @load reads from the slot at @slotOffset of the tracked object
-        // @objectIdx: the one held there when the function was entered (true, @held left null),
-        // or the one that every store of this function that reaches @load wrote there (true,
-        // @held set). False when the stores that reach it write different pointers, when the
-        // pointer of the entry and a store both reach it, or when another write may change it.
-        static bool resolvePointerHeldAtLoad(const llvm::LoadInst& load, unsigned objectIdx,
-                                             std::uint64_t slotOffset,
-                                             const TrackedObjectContext& tracked,
-                                             const llvm::DataLayout& DL, const llvm::Value*& held)
+        // The pointer that the slot at @slotOffset of the tracked object @objectIdx holds when
+        // @at runs: the one held there when the function was entered (true, @held left null), or
+        // the one that every store of this function that reaches @at wrote there (true, @held
+        // set). False when the stores that reach it write different pointers, when the pointer of
+        // the entry and a store both reach it, or when another write may change it.
+        static bool resolvePointerHeldAt(const llvm::Instruction& at, unsigned objectIdx,
+                                         std::uint64_t slotOffset,
+                                         const TrackedObjectContext& tracked,
+                                         const llvm::DataLayout& DL, const llvm::Value*& held)
         {
             held = nullptr;
             bool known = true;
@@ -1852,8 +1902,8 @@ namespace ctrace::stack::analysis
                 return false;
             };
 
-            const llvm::BasicBlock* start = load.getParent();
-            if (!lastWriteIn(*start, &load))
+            const llvm::BasicBlock* start = at.getParent();
+            if (!lastWriteIn(*start, &at))
             {
                 llvm::SmallPtrSet<const llvm::BasicBlock*, 16> visited;
                 llvm::SmallVector<const llvm::BasicBlock*, 16> worklist;
@@ -2108,7 +2158,7 @@ namespace ctrace::stack::analysis
                     // there since. Where that depends on the path, it goes nowhere known.
                     constexpr unsigned maxHeldDepth = 4;
                     const llvm::Value* held = nullptr;
-                    if (!resolvePointerHeldAtLoad(
+                    if (!resolvePointerHeldAt(
                             llvm::cast<llvm::LoadInst>(*ptrOperand->stripPointerCasts()),
                             slotObjectIdx, slotOffset, tracked, DL, held))
                     {
@@ -3339,82 +3389,6 @@ namespace ctrace::stack::analysis
             }
         }
 
-        static bool storeTargetsTrackedSlot(const llvm::StoreInst& SI, unsigned slotObjectIdx,
-                                            std::uint64_t slotOffset,
-                                            const TrackedObjectContext& tracked,
-                                            const llvm::DataLayout& DL)
-        {
-            unsigned objectIdx = 0;
-            std::uint64_t offset = 0;
-            bool hasConstOffset = false;
-            if (!resolveTrackedObjectBase(SI.getPointerOperand(), tracked, DL, objectIdx, offset,
-                                          hasConstOffset))
-            {
-                return false;
-            }
-
-            return hasConstOffset && objectIdx == slotObjectIdx && offset == slotOffset;
-        }
-
-        static const llvm::Value* findStoredPointerForTrackedSlotBeforeCall(
-            const llvm::CallBase& CB, unsigned slotObjectIdx, std::uint64_t slotOffset,
-            const TrackedObjectContext& tracked, const llvm::DataLayout& DL)
-        {
-            const llvm::BasicBlock* callBB = CB.getParent();
-            const llvm::Value* lastInBlock = nullptr;
-            if (callBB)
-            {
-                for (const llvm::Instruction& I : *callBB)
-                {
-                    if (&I == &CB)
-                        break;
-                    const auto* SI = llvm::dyn_cast<llvm::StoreInst>(&I);
-                    if (!SI)
-                        continue;
-                    if (!SI->getValueOperand()->getType()->isPointerTy())
-                        continue;
-                    if (!storeTargetsTrackedSlot(*SI, slotObjectIdx, slotOffset, tracked, DL))
-                        continue;
-                    lastInBlock = SI->getValueOperand()->stripPointerCasts();
-                }
-            }
-            if (lastInBlock)
-                return lastInBlock;
-
-            const llvm::Function* F = CB.getFunction();
-            if (!F)
-                return nullptr;
-
-            const llvm::Value* uniqueFallback = nullptr;
-            for (const llvm::BasicBlock& BB : *F)
-            {
-                for (const llvm::Instruction& I : BB)
-                {
-                    if (&BB == callBB && &I == &CB)
-                        break;
-                    const auto* SI = llvm::dyn_cast<llvm::StoreInst>(&I);
-                    if (!SI)
-                        continue;
-                    if (!SI->getValueOperand()->getType()->isPointerTy())
-                        continue;
-                    if (!storeTargetsTrackedSlot(*SI, slotObjectIdx, slotOffset, tracked, DL))
-                        continue;
-
-                    const llvm::Value* candidate = SI->getValueOperand()->stripPointerCasts();
-                    if (!uniqueFallback)
-                    {
-                        uniqueFallback = candidate;
-                    }
-                    else if (uniqueFallback != candidate)
-                    {
-                        return nullptr;
-                    }
-                }
-            }
-
-            return uniqueFallback;
-        }
-
         static void applyCalleeSummaryAtCall(
             const llvm::CallBase& CB, const llvm::Function& callee,
             const FunctionSummary& calleeSummary, const TrackedObjectContext& tracked,
@@ -3588,14 +3562,23 @@ namespace ctrace::stack::analysis
                             const std::uint64_t mappedSlotOffset =
                                 saturatingAdd(baseOffset, slotWrite.slotOffset);
 
-                            if (const llvm::Value* storedPtr =
-                                    findStoredPointerForTrackedSlotBeforeCall(
-                                        CB, objectIdx, mappedSlotOffset, tracked, DL))
+                            // The callee writes through the pointer that the slot holds when it
+                            // is called: one that this function stored there, or the one that its
+                            // own caller left there. Where that depends on the path, or where a
+                            // call may have changed it since, it writes nowhere known.
+                            const llvm::Value* held = nullptr;
+                            if (!resolvePointerHeldAt(CB, objectIdx, mappedSlotOffset, tracked, DL,
+                                                      held))
+                            {
+                                continue;
+                            }
+                            if (held)
                             {
                                 markKnownWriteOnPointerOperand(
-                                    storedPtr, tracked, DL, initialized, writeSeen, currentSummary,
+                                    held, tracked, DL, initialized, writeSeen, currentSummary,
                                     slotWrite.writeSizeBytes, slotWrite.pointeeOffset,
                                     slotWrite.vaList ? &CB : nullptr);
+                                continue;
                             }
 
                             if (currentSummary && isParamObject(obj) && obj.param)
@@ -4328,6 +4311,8 @@ namespace ctrace::stack::analysis
                 return;
             const ValueFacts values(F, promotedValues);
             tracked.values = &values;
+            const CalleeSummaries callees{&summaries, externalSummariesByName, calleeSymbolNames};
+            tracked.callees = &callees;
 
             const unsigned trackedCount = static_cast<unsigned>(tracked.objects.size());
 
