@@ -43,6 +43,53 @@ Notable changes are grouped by release. See [all releases](https://github.com/Co
   lambda converted to a pointer to function, and, in a multi-file run, a function that another
   file uses as a callback. A file analyzed alone still gets the suggestion for a function that
   only another file uses as a callback.
+- The uninitialized-variable analysis counts `va_start` and `va_copy` as a write of the `va_list`
+  they are given (#298). A `va_list` that `va_arg`, `vsnprintf` or `va_end` read after its
+  `va_start` was reported as "never initialized" or as read before its initialization, on arm64
+  macOS, on x86_64 Linux, on aarch64 Linux and on 32-bit PowerPC Linux. The write covers the
+  `va_list` alone, as clang declares it and LLVM lowers these intrinsics for the target and for the
+  calling convention of the function: one pointer on Darwin, on Windows and UEFI and for a function
+  of the Win64 convention (`ms_abi`), 24 bytes for System V on x86_64 (16 on x32), 32 bytes for
+  AAPCS on AArch64 and on SystemZ outside z/OS, 12 bytes on Hexagon with musl and on Xtensa, and
+  one pointer on every other target. On z/OS, clang 20 declares the 32 bytes of SystemZ, but LLVM's
+  `va_start` and `va_copy` write one pointer at their start: reading the other fields after them is
+  still reported, also where clang 20's `va_arg` reads them. On 32-bit PowerPC outside AIX, the
+  write covers the two counts and the two pointers of the 12 bytes, but not the two reserved bytes
+  between them, which `va_start` leaves as they are and `va_copy` copies as they are: reading them
+  is still reported after `va_start`, and after a `va_copy` from a `va_list` where they hold
+  nothing. A field that follows a `va_list` in a structure stays uninitialized, and reading it is
+  still reported, in optimized IR without debug information too: every `va_list` holds a pointer at
+  least, so the write never reaches the fields around it. `va_arg` and the source of `va_copy`
+  count as reads of their `va_list`: one that runs before `va_start` is reported. A function that
+  copies a `va_list` into the one of its caller keeps that in its summary, in the same file or in
+  another one analyzed with it, also through a pointer that the caller gives inside a structure,
+  when every path to its return makes the copy, in one block or on each branch of a test: after a
+  copy that a path skips, made by the function or by one it calls, the read of the caller's
+  `va_list` is still reported. A copy through a pointer that a structure holds goes to the
+  `va_list` that this pointer designates when the copy is made: when the function stores another
+  pointer there first, the read of the `va_list` that the caller gave is still reported, and the
+  other one counts as written.
+- A function that writes through the pointer that a structure of its caller holds writes where that
+  pointer points when the function is called (#298). After the caller's last store there, a call
+  given the structure that may store another pointer there, because its summary writes these bytes
+  or because no summary describes it, leaves the variable stored there before without a known value:
+  reading it is reported, where that variable counted as written. A call whose summary writes other
+  bytes of the structure, or a `memset` of a known length over other bytes, leaves the pointer as it
+  was. A function that leaves the value of one of its parameters in a field of what another one
+  points to, on every path to its return, keeps that in its summary, in the same file or in another
+  one analyzed with it: after a call to it, the variable that its caller gave is the one written
+  through that field, where it was reported as never initialized or as read before its
+  initialization.
+- A store through the pointer that a structure of the caller holds counts, for the caller, as a
+  write of the variable it points to, as a call that writes through that pointer already did.
+  Reading the variable after the call was reported as read before its initialization, unless the
+  call was inlined.
+- The uninitialized-variable analysis reports a read of a variable once for each location that the
+  debug information gives it. A read that the compiler turns into several loads at one location
+  was reported once for each load, with the same text: three times for a `va_arg` that reads a
+  `va_list` without a value on x86_64 Linux, which loads the offset of the next register, then the
+  register save area or the area of the arguments on the stack. Reads at the same line and column
+  of two headers, or of two calls inlined at different places, are still reported apart.
 - `scripts/ci/run_code_analysis.py` gives `--jobs=1` to each analyzer when it runs one on every
   processor. Each of them used to choose its own number of threads, as if it had every processor
   to itself. A `--jobs` or a `--config` passed through `--analyzer-arg` keeps the caller's

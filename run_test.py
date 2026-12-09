@@ -24,6 +24,9 @@ from typing import Optional
 DEFAULT_ANALYZER = Path("./build/stack_usage_analyzer")
 DEFAULT_TEST_DIR = Path("test")
 DEFAULT_CACHE_DIR = Path(".cache/run_test")
+# Sources that a dedicated check analyzes with the files they go with: unlike those of the test
+# directory, check_file never analyzes them alone.
+FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
 
 
 # A single analyzer invocation that outlives this budget is treated as hung.
@@ -3006,6 +3009,272 @@ def check_uninitialized_cross_tu_no_effect() -> bool:
     return ok
 
 
+def check_uninitialized_va_list_on_targets() -> bool:
+    """
+    va_start and va_copy initialize the va_list they are given, whose size depends on the target
+    and on the calling convention of the function: one pointer, an array of one structure of 24
+    bytes, or a structure of 32 bytes. For each, no function that starts its va_list before
+    reading it is reported, and these stay reported: a va_arg or a va_copy that reads a va_list
+    before its va_start, the field that follows a va_list in a structure, and a va_list that
+    nothing starts. That last one is a read where the va_list is loaded or copied for the call,
+    and a variable never initialized where the call is given its address. The same holds in IR
+    optimized without debug information, where the address of a va_list inside a structure, or
+    inside an element of an array of them, is an offset in bytes, and for the functions of the
+    Win64 convention on x86_64 Linux, whose va_list is one pointer. On 32-bit PowerPC Linux, the
+    va_list is an array of one structure of 12 bytes whose two reserved bytes va_start leaves as
+    they are: a read of them stays reported, after va_start and after a va_copy from a va_list
+    where they hold nothing, also one that another function makes through a pointer that a
+    structure holds, and va_copy copies them where they hold a value. On z/OS, va_start and
+    va_copy write one pointer at the start of the 32 bytes that clang declares: a read of the
+    other fields stays reported after them, and a read of that pointer does not.
+    """
+    title = "va_start and va_copy on the va_list of five targets"
+    kept = [
+        "copies_before_start",
+        "reads_before_start",
+        "reads_past_inner_list",
+        "reads_past_leading_list",
+    ]
+    never_started = ["logs_without_start"]
+    past_fields = ["reads_past_inner_list", "reads_past_leading_list", "reads_past_second_inner_list"]
+    reads = _check_cross_tu_rule(
+        f"{title}, reads",
+        "uninitialized-variable",
+        "uninitialized-local-va-list-",
+        "UninitializedLocalRead",
+        [
+            ("arm64 macOS", ["on-arm64-darwin.ll"], sorted(kept + never_started)),
+            ("x86_64 Linux", ["on-x86_64-linux.ll"], kept),
+            ("aarch64 Linux", ["on-aarch64-linux.ll"], sorted(kept + never_started)),
+            (
+                "arm64 macOS, optimized",
+                ["on-arm64-darwin-optimized.ll"],
+                sorted(past_fields + ["reads_inner_list_before_start"]),
+            ),
+            ("x86_64 Linux, optimized", ["on-x86_64-linux-optimized.ll"], past_fields),
+            ("x86_64 Linux, ms_abi", ["ms-abi-on-x86_64-linux.ll"], ["reads_past_inner_list"]),
+            (
+                "32-bit PowerPC Linux, optimized",
+                ["on-powerpc-linux-optimized.ll"],
+                [
+                    "reads_copied_reserved",
+                    "reads_past_inner_list",
+                    "reads_reserved",
+                    "reads_reserved_through_holder",
+                ],
+            ),
+            (
+                "z/OS, optimized",
+                ["on-zos.ll"],
+                ["reads_fpr", "reads_overflow_area", "reads_save_area", "reads_save_area_of_copy"],
+            ),
+        ],
+        [],
+    )
+    never_initialized = _check_cross_tu_rule(
+        f"{title}, variables never initialized",
+        "uninitialized-variable",
+        "uninitialized-local-va-list-",
+        "UninitializedLocalVariable",
+        [
+            ("arm64 macOS", ["on-arm64-darwin.ll"], []),
+            ("x86_64 Linux", ["on-x86_64-linux.ll"], never_started),
+            ("aarch64 Linux", ["on-aarch64-linux.ll"], []),
+            ("arm64 macOS, optimized", ["on-arm64-darwin-optimized.ll"], []),
+            ("x86_64 Linux, optimized", ["on-x86_64-linux-optimized.ll"], []),
+            ("x86_64 Linux, ms_abi", ["ms-abi-on-x86_64-linux.ll"], []),
+            ("32-bit PowerPC Linux, optimized", ["on-powerpc-linux-optimized.ll"], []),
+            ("z/OS, optimized", ["on-zos.ll"], []),
+        ],
+        [],
+    )
+    return reads and never_initialized
+
+
+def check_uninitialized_va_list_cross_tu() -> bool:
+    """
+    A function that copies a va_list into the one of its caller writes it, for its callers in
+    another file too, whatever the sort order: the va_arg that reads it is not reported. One that
+    writes nothing leaves it as it was: with its file, that va_arg is reported. The caller's
+    file alone presumes that both write, and reports nothing.
+    """
+    title = "uninitialized summaries of functions that copy a va_list, across files"
+    reads = _check_cross_tu_rule(
+        f"{title}, reads",
+        "uninitialized-variable",
+        "cross-tu-uninitialized-va-list-",
+        "UninitializedLocalRead",
+        [
+            ("use alone", ["use.c"], []),
+            ("def and use", ["def.c", "use.c"], ["first_of_nothing_cross_tu"]),
+        ],
+        [("use sorted first", ["use.c", "def.c"], ["first_of_nothing_cross_tu"])],
+    )
+    never_initialized = _check_cross_tu_rule(
+        f"{title}, variables never initialized",
+        "uninitialized-variable",
+        "cross-tu-uninitialized-va-list-",
+        "UninitializedLocalVariable",
+        [("use alone", ["use.c"], []), ("def and use", ["def.c", "use.c"], [])],
+        [("use sorted first", ["use.c", "def.c"], [])],
+    )
+    return reads and never_initialized
+
+
+def check_uninitialized_va_list_holder_cross_tu() -> bool:
+    """
+    On 32-bit PowerPC Linux, a function of another file copies a va_list into the one of its
+    caller through a pointer that a structure holds. Its summary keeps where each field of the
+    va_list starts: the caller's va_arg is not reported, and its read of the reserved bytes, which
+    va_copy leaves without a value there, is, whatever the sort order.
+    """
+    title = "a va_list that a function of another file copies through a structure"
+    reads = _check_cross_tu_rule(
+        f"{title}, reads",
+        "uninitialized-variable",
+        "cross-tu-uninitialized-va-list-holder-",
+        "UninitializedLocalRead",
+        [("def and use", ["def.ll", "use.ll"], ["reserved_of_copy_through_holder_cross_tu"])],
+        [("use sorted first", ["use.ll", "def.ll"], ["reserved_of_copy_through_holder_cross_tu"])],
+    )
+    never_initialized = _check_cross_tu_rule(
+        f"{title}, variables never initialized",
+        "uninitialized-variable",
+        "cross-tu-uninitialized-va-list-holder-",
+        "UninitializedLocalVariable",
+        [("def and use", ["def.ll", "use.ll"], [])],
+        [("use sorted first", ["use.ll", "def.ll"], [])],
+    )
+    return reads and never_initialized
+
+
+# The callers that read a va_list that a copy may not have written: one that a path to the return
+# skips, or one that the function made through another pointer than the one the caller gave.
+_VA_LIST_MAYBE_COPIED = [
+    "reads_maybe_held",
+    "reads_maybe_held_through_call",
+    "reads_maybe_into",
+    "reads_maybe_through_call",
+    "reads_old_target",
+]
+
+
+def check_uninitialized_va_list_conditional_copy() -> bool:
+    """
+    A va_copy that a path to the return skips leaves the caller's va_list without a value on
+    that path, whether the function copies through a pointer that a structure holds, directly,
+    or through a call it makes on one path only: the va_arg that reads it is reported. A copy
+    made on every path to the return, in one block or on each branch of a test, initializes it,
+    and nothing is reported. A copy through the pointer that a structure holds goes to the va_list
+    that it designates when the copy is made: after the function stored another one there, the
+    va_list that the caller gave stays without a value, and the other one has one.
+    """
+    title = "a va_list that a function copies on one path or on every path to its return"
+    reads = _check_cross_tu_rule(
+        f"{title}, reads",
+        "uninitialized-variable",
+        "uninitialized-local-va-list-",
+        "UninitializedLocalRead",
+        [("same file", ["conditional-copy.c"], _VA_LIST_MAYBE_COPIED)],
+        [],
+    )
+    never_initialized = _check_cross_tu_rule(
+        f"{title}, variables never initialized",
+        "uninitialized-variable",
+        "uninitialized-local-va-list-",
+        "UninitializedLocalVariable",
+        [("same file", ["conditional-copy.c"], [])],
+        [],
+    )
+    return reads and never_initialized
+
+
+def check_uninitialized_va_list_conditional_copy_cross_tu() -> bool:
+    """
+    The same copies, made by the functions of another file: their summaries keep a copy made on
+    every path to the return, and not one that a path skips, whatever the sort order. The two
+    files are in FIXTURES_DIR: the caller's file alone also reports the reads after the copies
+    that every path makes through a structure, as the write presumed of a function it does not
+    see does not reach the va_list that the structure holds.
+    """
+    title = "a va_list that a function of another file copies on one path or on every path"
+    reads = _check_cross_tu_rule(
+        f"{title}, reads",
+        str(FIXTURES_DIR),
+        "cross-tu-uninitialized-va-list-conditional-",
+        "UninitializedLocalRead",
+        [("def and use", ["def.c", "use.c"], _VA_LIST_MAYBE_COPIED)],
+        [("use sorted first", ["use.c", "def.c"], _VA_LIST_MAYBE_COPIED)],
+    )
+    never_initialized = _check_cross_tu_rule(
+        f"{title}, variables never initialized",
+        str(FIXTURES_DIR),
+        "cross-tu-uninitialized-va-list-conditional-",
+        "UninitializedLocalVariable",
+        [("def and use", ["def.c", "use.c"], [])],
+        [("use sorted first", ["use.c", "def.c"], [])],
+    )
+    return reads and never_initialized
+
+
+def check_uninitialized_va_list_target_set_by_call() -> bool:
+    """
+    A function that copies through the pointer that a structure holds writes the va_list that
+    this pointer designates when it is called. After a call that stores another pointer in the
+    structure, the va_arg that reads the va_list stored there before is reported, and the new
+    one has a value. A call that writes another field of the structure leaves the pointer as it
+    was: nothing is reported.
+    """
+    title = "a va_list copied through a structure after a call that changes it"
+    reads = _check_cross_tu_rule(
+        f"{title}, reads",
+        "uninitialized-variable",
+        "uninitialized-local-va-list-",
+        "UninitializedLocalRead",
+        [("same file", ["target-set-by-call.c"], ["reads_old_target"])],
+        [],
+    )
+    never_initialized = _check_cross_tu_rule(
+        f"{title}, variables never initialized",
+        "uninitialized-variable",
+        "uninitialized-local-va-list-",
+        "UninitializedLocalVariable",
+        [("same file", ["target-set-by-call.c"], [])],
+        [],
+    )
+    return reads and never_initialized
+
+
+def check_uninitialized_va_list_target_set_by_call_cross_tu() -> bool:
+    """
+    The same calls, to functions of another file: the summary of the function that stores a
+    pointer in the structure keeps which one, whatever the sort order. The caller's file alone
+    presumes that the unknown functions write the va_list they are given, not the one that the
+    structure held: its va_arg is reported too.
+    """
+    title = "a va_list copied through a structure after a call to another file that changes it"
+    reads = _check_cross_tu_rule(
+        f"{title}, reads",
+        "uninitialized-variable",
+        "cross-tu-uninitialized-va-list-target-set-by-call-",
+        "UninitializedLocalRead",
+        [
+            ("use alone", ["use.c"], ["reads_old_target"]),
+            ("def and use", ["def.c", "use.c"], ["reads_old_target"]),
+        ],
+        [("use sorted first", ["use.c", "def.c"], ["reads_old_target"])],
+    )
+    never_initialized = _check_cross_tu_rule(
+        f"{title}, variables never initialized",
+        "uninitialized-variable",
+        "cross-tu-uninitialized-va-list-target-set-by-call-",
+        "UninitializedLocalVariable",
+        [("use alone", ["use.c"], []), ("def and use", ["def.c", "use.c"], [])],
+        [("use sorted first", ["use.c", "def.c"], [])],
+    )
+    return reads and never_initialized
+
+
 def check_const_param_cross_tu() -> bool:
     """
     #157: a pointer passed only to a function defined in another file, whose parameter points to
@@ -3104,7 +3373,8 @@ def _check_cross_tu_rule(
     """
     Runs each case in both passes: the analyzer over its fixtures, then the functions reported
     under rule_id. The analyzer sorts its inputs: copied_cases run on copies named so that the
-    files keep the listed order.
+    files keep the listed order. directory is under the test directory, or absolute, such as
+    FIXTURES_DIR.
     """
     print(f"=== Testing {title} ===")
     fixtures = RUN_CONFIG.test_dir / directory
@@ -6495,6 +6765,13 @@ def main() -> int:
         check_ownership_wrapper_metadata,
         check_uninitialized_cross_tu,
         check_uninitialized_cross_tu_no_effect,
+        check_uninitialized_va_list_on_targets,
+        check_uninitialized_va_list_cross_tu,
+        check_uninitialized_va_list_holder_cross_tu,
+        check_uninitialized_va_list_conditional_copy,
+        check_uninitialized_va_list_conditional_copy_cross_tu,
+        check_uninitialized_va_list_target_set_by_call,
+        check_uninitialized_va_list_target_set_by_call_cross_tu,
         check_uninitialized_snprintf_cross_tu,
         check_uninitialized_snprintf_sized_cross_tu,
         check_uninitialized_snprintf_promoted_size,

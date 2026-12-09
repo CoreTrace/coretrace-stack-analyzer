@@ -41,13 +41,30 @@ namespace ctrace::stack::analysis
     {
         std::uint64_t slotOffset = 0;
         std::uint64_t writeSizeBytes = 0; // 0 => unknown/full pointee write.
+        std::uint64_t pointeeOffset = 0;  // Where the write starts in the pointee.
+        // A va_start or va_copy, kept because it is made on every path to a return.
+        bool vaList = false;
+        std::uint8_t reservedPadding[7] = {};
+    };
+
+    // The pointer that the function leaves, on every path to a return, in the slot at slotOffset
+    // of what the parameter points to: the value of its parameter valueArgNo.
+    struct UninitializedSummaryPointerSlotStore
+    {
+        std::uint64_t slotOffset = 0;
+        unsigned valueArgNo = 0;
+        std::uint8_t reservedPadding[4] = {};
     };
 
     struct UninitializedSummaryParamEffect
     {
         std::vector<UninitializedSummaryRange> readBeforeWriteRanges;
         std::vector<UninitializedSummaryRange> writeRanges;
+        // The bytes that a va_start or a va_copy writes on every path to a return. One that a
+        // path skips is no write for the callers.
+        std::vector<UninitializedSummaryRange> vaListWriteRanges;
         std::vector<UninitializedSummaryPointerSlotWrite> pointerSlotWrites;
+        std::vector<UninitializedSummaryPointerSlotStore> pointerSlotStores;
         std::uint64_t hasUnknownReadBeforeWrite : 1 = false;
         std::uint64_t hasUnknownWrite : 1 = false;
         // A write whose size is the parameter writeSizeParam of the function: nothing is

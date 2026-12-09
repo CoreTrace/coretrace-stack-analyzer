@@ -754,6 +754,154 @@ namespace
         return report.failures == 0;
     }
 
+    /// va_start and va_copy write the va_list of the target, or of the calling convention that
+    /// the function asks for, as clang declares it and LLVM lowers them: each byte of the
+    /// va_list that they write is initialized; the reserved bytes of a 32-bit PowerPC va_list,
+    /// which they leave as they are, and the byte after the va_list are not. Without a known
+    /// target, the write is one pointer, and the bytes after it stay uninitialized.
+    bool testUninitializedVaListBytesFollowTarget(TestReport& report)
+    {
+        using namespace ctrace::stack::analysis;
+        struct Case
+        {
+            const char* triple;
+            const char* dataLayout;
+            const char* convention;
+            const char* intrinsic;
+            unsigned size;
+            std::set<unsigned> unwritten;
+        };
+        const Case cases[] = {
+            {"x86_64-unknown-linux-gnu", "e", "", "va_start", 24, {}},
+            {"x86_64-unknown-linux-gnu", "e", "", "va_copy", 24, {}},
+            {"x86_64-unknown-linux-gnu", "e", "win64cc", "va_start", 8, {}},
+            {"x86_64-unknown-linux-gnu", "e", "win64cc", "va_copy", 8, {}},
+            {"x86_64-pc-windows-msvc", "e", "", "va_start", 8, {}},
+            {"x86_64-pc-windows-msvc", "e", "x86_64_sysvcc", "va_start", 24, {}},
+            {"x86_64-unknown-uefi", "e", "", "va_start", 8, {}},
+            {"x86_64-unknown-linux-gnux32", "e-p:32:32", "", "va_start", 16, {}},
+            {"i686-unknown-linux-gnu", "e-p:32:32", "", "va_start", 4, {}},
+            {"aarch64-unknown-linux-gnu", "e", "", "va_start", 32, {}},
+            {"aarch64-unknown-linux-gnu", "e", "", "va_copy", 32, {}},
+            {"aarch64-unknown-linux-gnu", "e", "win64cc", "va_start", 8, {}},
+            {"aarch64-unknown-linux-gnu", "e", "win64cc", "va_copy", 32, {}},
+            {"aarch64-pc-windows-msvc", "e", "", "va_start", 8, {}},
+            {"arm64-apple-macosx15.0.0", "e", "", "va_start", 8, {}},
+            {"arm64_32-apple-watchos", "e-p:32:32", "", "va_start", 4, {}},
+            {"powerpc-unknown-linux-gnu", "E-p:32:32", "", "va_start", 12, {2, 3}},
+            {"powerpc-unknown-linux-gnu", "E-p:32:32", "", "va_copy", 12, {2, 3}},
+            {"powerpcle-unknown-linux-gnu", "e-p:32:32", "", "va_start", 12, {2, 3}},
+            {"powerpc-ibm-aix", "E-p:32:32", "", "va_start", 4, {}},
+            {"s390x-unknown-linux-gnu", "E", "", "va_start", 32, {}},
+            {"s390x-ibm-zos", "E", "", "va_start", 8, {}},
+            {"s390x-ibm-zos", "E", "", "va_copy", 8, {}},
+            {"s390x-ibm-zos-elf", "E", "", "va_start", 32, {}},
+            {"hexagon-unknown-linux-musl", "e-p:32:32", "", "va_start", 12, {}},
+            {"hexagon-unknown-elf", "e-p:32:32", "", "va_start", 4, {}},
+            {"xtensa-unknown-elf", "e-p:32:32", "", "va_start", 12, {}},
+            {"riscv64-unknown-linux-gnu", "e", "", "va_start", 8, {}},
+            {"", "e", "", "va_start", 8, {}},
+        };
+        const auto analyzeAll = [](const llvm::Function&) { return true; };
+        for (const Case& c : cases)
+        {
+            const std::string call = std::string(c.intrinsic) == "va_copy"
+                                         ? "call void @llvm.va_copy.p0(ptr %object, ptr %source)"
+                                         : "call void @llvm.va_start.p0(ptr %object)";
+            const auto readAt = [&](unsigned offset)
+            {
+                return "define " + std::string(c.convention) + " i8 @read_" +
+                       std::to_string(offset) +
+                       "(ptr %source, ...) {\n"
+                       "  %object = alloca [64 x i8], align 16\n  " +
+                       call + "\n  %byte = getelementptr inbounds i8, ptr %object, i64 " +
+                       std::to_string(offset) +
+                       "\n  %value = load i8, ptr %byte\n  ret i8 %value\n}\n";
+            };
+            std::string ir = std::string("target datalayout = \"") + c.dataLayout +
+                             "\"\ntarget triple = \"" + c.triple +
+                             "\"\ndeclare void @llvm.va_start.p0(ptr)\n"
+                             "declare void @llvm.va_copy.p0(ptr, ptr)\n";
+            std::set<std::string> expected{"read_" + std::to_string(c.size)};
+            for (unsigned offset = 0; offset <= c.size; ++offset)
+            {
+                ir += readAt(offset);
+                if (c.unwritten.count(offset))
+                    expected.insert("read_" + std::to_string(offset));
+            }
+            const std::string label = std::string("Uninitialized va_list: ") + c.intrinsic +
+                                      " on " + (*c.triple ? c.triple : "no target") +
+                                      (*c.convention ? std::string(", ") + c.convention : "") +
+                                      " writes " + std::to_string(c.size) + " bytes" +
+                                      (c.unwritten.empty() ? "" : " but its reserved bytes");
+            llvm::LLVMContext context;
+            llvm::SMDiagnostic error;
+            const std::unique_ptr<llvm::Module> module =
+                llvm::parseAssemblyString(ir, error, context);
+            if (!module)
+            {
+                report.expect(false, label + ": the IR does not parse");
+                continue;
+            }
+            std::set<std::string> reported;
+            for (const UninitializedLocalReadIssue& issue :
+                 analyzeUninitializedLocalReads(*module, analyzeAll, nullptr))
+            {
+                reported.insert(issue.funcName);
+            }
+            report.expect(reported == expected, label);
+        }
+        return report.failures == 0;
+    }
+
+    /// A function that copies a 32-bit PowerPC va_list through a pointer that its parameter holds
+    /// writes two fields of the pointee: the counts at its start, and the two pointers four bytes
+    /// after it. Its summary keeps where each starts in the pointee, which its callers apply.
+    bool testUninitializedSummaryKeepsPointeeOffsets(TestReport& report)
+    {
+        using namespace ctrace::stack::analysis;
+        llvm::LLVMContext context;
+        llvm::SMDiagnostic error;
+        const std::unique_ptr<llvm::Module> module = llvm::parseAssemblyString(R"IR(
+target datalayout = "E-m:e-p:32:32-Fn32-i64:64-n32"
+target triple = "powerpc-unknown-linux-gnu"
+declare void @llvm.va_copy.p0(ptr, ptr)
+
+define void @copies_into_holder(ptr %into, ptr %from) {
+  %list = load ptr, ptr %into
+  call void @llvm.va_copy.p0(ptr %list, ptr %from)
+  ret void
+}
+)IR",
+                                                                               error, context);
+        if (!module)
+        {
+            report.expect(false, "Pointee offsets: the IR does not parse");
+            return false;
+        }
+        const UninitializedSummaryIndex index = buildUninitializedSummaryIndex(
+            *module, [](const llvm::Function&) { return true; },
+            static_cast<const UninitializedSummaryIndex*>(nullptr));
+        const auto it =
+            index.functions.find(linkerSymbolName(*module->getFunction("copies_into_holder")));
+        const bool hasEffect = it != index.functions.end() && !it->second.paramEffects.empty();
+        report.expect(hasEffect, "Pointee offsets: copies_into_holder writes through its holder");
+        if (!hasEffect)
+            return false;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> writes;
+        bool throughSlotZero = true;
+        for (const UninitializedSummaryPointerSlotWrite& write :
+             it->second.paramEffects[0].pointerSlotWrites)
+        {
+            throughSlotZero = throughSlotZero && write.slotOffset == 0;
+            writes.emplace_back(write.pointeeOffset, write.writeSizeBytes);
+        }
+        std::sort(writes.begin(), writes.end());
+        report.expect(throughSlotZero && writes == decltype(writes){{0, 2}, {4, 8}},
+                      "Pointee offsets: the counts at 0 and the pointers at 4, through slot 0");
+        return report.failures == 0;
+    }
+
     /// The functions of @ir that the uninitialized-variable analysis reports a read in, or
     /// nullopt when @ir does not parse.
     std::optional<std::set<std::string>> uninitializedReadsIn(const std::string& ir)
@@ -956,6 +1104,952 @@ out:
                       "before the call, keeps the proof");
         report.expect(reported && reported->count("keeps_one_lifetime") == 0,
                       "Checked snprintf across lifetimes: one lifetime keeps the proof");
+        return report.failures == 0;
+    }
+
+    /// A va_copy into the va_list of a caller, directly, through a pointer that a parameter
+    /// holds, or through a call, also one given the caller's own va_list inside a structure,
+    /// counts for the caller only when every path to the return makes it, in one block or in a
+    /// block of each branch. After a copy that a path skips, the read of that va_list is
+    /// reported; after copies on both branches, it is not. So in the module of the copy and in
+    /// another one given its summaries, also through a function of that other module that calls
+    /// an imported copy on one path only.
+    bool testUninitializedVaListCopyCountsWhenMadeBeforeEveryReturn(TestReport& report)
+    {
+        using namespace ctrace::stack::analysis;
+        const std::string header = "target datalayout = \"e-m:o-i64:64-i128:128-n32:64-S128\"\n"
+                                   "target triple = \"arm64-apple-macosx15.0.0\"\n";
+        const std::string copiers = R"IR(
+declare void @llvm.va_copy.p0(ptr, ptr)
+
+define void @maybe_copies_held(ptr %holder, ptr %from, i1 %copy) {
+entry:
+  br i1 %copy, label %then, label %done
+then:
+  %target = load ptr, ptr %holder
+  call void @llvm.va_copy.p0(ptr %target, ptr %from)
+  br label %done
+done:
+  ret void
+}
+
+define void @always_copies_held(ptr %holder, ptr %from, i1 %copy) {
+  %target = load ptr, ptr %holder
+  call void @llvm.va_copy.p0(ptr %target, ptr %from)
+  ret void
+}
+
+define void @maybe_copies_into(ptr %into, ptr %from, i1 %copy) {
+entry:
+  br i1 %copy, label %then, label %done
+then:
+  call void @llvm.va_copy.p0(ptr %into, ptr %from)
+  br label %done
+done:
+  ret void
+}
+
+define void @always_copies_into(ptr %into, ptr %from, i1 %copy) {
+  call void @llvm.va_copy.p0(ptr %into, ptr %from)
+  ret void
+}
+
+define void @maybe_calls_copier(ptr %into, ptr %from, i1 %copy) {
+entry:
+  br i1 %copy, label %then, label %done
+then:
+  call void @always_copies_into(ptr %into, ptr %from, i1 %copy)
+  br label %done
+done:
+  ret void
+}
+
+define void @always_calls_copier(ptr %into, ptr %from, i1 %copy) {
+  call void @always_copies_into(ptr %into, ptr %from, i1 %copy)
+  ret void
+}
+
+define void @maybe_calls_held_copier(ptr %holder, ptr %from, i1 %copy) {
+entry:
+  br i1 %copy, label %then, label %done
+then:
+  call void @always_copies_held(ptr %holder, ptr %from, i1 %copy)
+  br label %done
+done:
+  ret void
+}
+
+define void @always_calls_held_copier(ptr %holder, ptr %from, i1 %copy) {
+  call void @always_copies_held(ptr %holder, ptr %from, i1 %copy)
+  ret void
+}
+
+define void @maybe_copies_param_through_holder(ptr %into, ptr %from, i1 %copy) {
+entry:
+  %holder = alloca ptr
+  store ptr %into, ptr %holder
+  br i1 %copy, label %then, label %done
+then:
+  call void @always_copies_held(ptr %holder, ptr %from, i1 %copy)
+  br label %done
+done:
+  ret void
+}
+
+define void @always_copies_param_through_holder(ptr %into, ptr %from, i1 %copy) {
+  %holder = alloca ptr
+  store ptr %into, ptr %holder
+  call void @always_copies_held(ptr %holder, ptr %from, i1 %copy)
+  ret void
+}
+
+define void @both_copy_held(ptr %holder, ptr %from, i1 %copy) {
+entry:
+  br i1 %copy, label %one, label %other
+one:
+  %target.one = load ptr, ptr %holder
+  call void @llvm.va_copy.p0(ptr %target.one, ptr %from)
+  br label %done
+other:
+  %target.other = load ptr, ptr %holder
+  call void @llvm.va_copy.p0(ptr %target.other, ptr %from)
+  br label %done
+done:
+  ret void
+}
+
+define void @both_copy_into(ptr %into, ptr %from, i1 %copy) {
+entry:
+  br i1 %copy, label %one, label %other
+one:
+  call void @llvm.va_copy.p0(ptr %into, ptr %from)
+  br label %done
+other:
+  call void @llvm.va_copy.p0(ptr %into, ptr %from)
+  br label %done
+done:
+  ret void
+}
+
+define void @both_call_copier(ptr %into, ptr %from, i1 %copy) {
+entry:
+  br i1 %copy, label %one, label %other
+one:
+  call void @always_copies_into(ptr %into, ptr %from, i1 %copy)
+  br label %done
+other:
+  call void @always_copies_into(ptr %into, ptr %from, i1 %copy)
+  br label %done
+done:
+  ret void
+}
+
+define void @both_call_held_copier(ptr %holder, ptr %from, i1 %copy) {
+entry:
+  br i1 %copy, label %one, label %other
+one:
+  call void @always_copies_held(ptr %holder, ptr %from, i1 %copy)
+  br label %done
+other:
+  call void @always_copies_held(ptr %holder, ptr %from, i1 %copy)
+  br label %done
+done:
+  ret void
+}
+
+define void @mixed_copy_into(ptr %into, ptr %from, i1 %copy) {
+entry:
+  br i1 %copy, label %one, label %other
+one:
+  call void @llvm.va_copy.p0(ptr %into, ptr %from)
+  br label %done
+other:
+  call void @always_copies_into(ptr %into, ptr %from, i1 %copy)
+  br label %done
+done:
+  ret void
+}
+)IR";
+        const auto heldReader = [](const std::string& reader, const std::string& copier)
+        {
+            return "define ptr @" + reader +
+                   "(ptr %from, i1 %copy) {\n"
+                   "  %destination = alloca ptr\n  %holder = alloca ptr\n"
+                   "  store ptr %destination, ptr %holder\n  call void @" +
+                   copier +
+                   "(ptr %holder, ptr %from, i1 %copy)\n"
+                   "  %value = load ptr, ptr %destination\n  ret ptr %value\n}\n";
+        };
+        const auto directReader = [](const std::string& reader, const std::string& copier)
+        {
+            return "define ptr @" + reader +
+                   "(ptr %from, i1 %copy) {\n  %destination = alloca ptr\n  call void @" + copier +
+                   "(ptr %destination, ptr %from, i1 %copy)\n"
+                   "  %value = load ptr, ptr %destination\n  ret ptr %value\n}\n";
+        };
+        const std::string readers =
+            heldReader("reads_maybe_held", "maybe_copies_held") +
+            heldReader("reads_always_held", "always_copies_held") +
+            directReader("reads_maybe_into", "maybe_copies_into") +
+            directReader("reads_always_into", "always_copies_into") +
+            directReader("reads_maybe_through_call", "maybe_calls_copier") +
+            directReader("reads_always_through_call", "always_calls_copier") +
+            heldReader("reads_maybe_held_through_call", "maybe_calls_held_copier") +
+            heldReader("reads_always_held_through_call", "always_calls_held_copier") +
+            directReader("reads_maybe_param_through_holder", "maybe_copies_param_through_holder") +
+            directReader("reads_always_param_through_holder",
+                         "always_copies_param_through_holder") +
+            heldReader("reads_both_held", "both_copy_held") +
+            directReader("reads_both_into", "both_copy_into") +
+            directReader("reads_both_through_call", "both_call_copier") +
+            heldReader("reads_both_held_through_call", "both_call_held_copier") +
+            directReader("reads_mixed_into", "mixed_copy_into");
+        const std::string declarations =
+            "declare void @maybe_copies_held(ptr, ptr, i1)\n"
+            "declare void @always_copies_held(ptr, ptr, i1)\n"
+            "declare void @maybe_copies_into(ptr, ptr, i1)\n"
+            "declare void @always_copies_into(ptr, ptr, i1)\n"
+            "declare void @maybe_calls_copier(ptr, ptr, i1)\n"
+            "declare void @always_calls_copier(ptr, ptr, i1)\n"
+            "declare void @maybe_calls_held_copier(ptr, ptr, i1)\n"
+            "declare void @always_calls_held_copier(ptr, ptr, i1)\n"
+            "declare void @maybe_copies_param_through_holder(ptr, ptr, i1)\n"
+            "declare void @always_copies_param_through_holder(ptr, ptr, i1)\n"
+            "declare void @both_copy_held(ptr, ptr, i1)\n"
+            "declare void @both_copy_into(ptr, ptr, i1)\n"
+            "declare void @both_call_copier(ptr, ptr, i1)\n"
+            "declare void @both_call_held_copier(ptr, ptr, i1)\n"
+            "declare void @mixed_copy_into(ptr, ptr, i1)\n";
+        const std::set<std::string> expected{"reads_maybe_held", "reads_maybe_held_through_call",
+                                             "reads_maybe_into", "reads_maybe_through_call",
+                                             "reads_maybe_param_through_holder"};
+
+        const auto sameModule = uninitializedReadsIn(header + copiers + readers);
+        report.expect(sameModule && *sameModule == expected,
+                      "Conditional va_copy: in one module, only the reads after a copy that a "
+                      "path skips are reported");
+
+        llvm::LLVMContext context;
+        llvm::SMDiagnostic error;
+        const std::unique_ptr<llvm::Module> definitions =
+            llvm::parseAssemblyString(header + copiers, error, context);
+        // Functions of the module of the readers that call an imported copy on one path only,
+        // or on every path to their return.
+        const std::string localCallers = R"IR(
+define void @maybe_calls_imported_copier(ptr %into, ptr %from, i1 %copy) {
+entry:
+  br i1 %copy, label %then, label %done
+then:
+  call void @always_copies_into(ptr %into, ptr %from, i1 %copy)
+  br label %done
+done:
+  ret void
+}
+
+define void @always_calls_imported_copier(ptr %into, ptr %from, i1 %copy) {
+  call void @always_copies_into(ptr %into, ptr %from, i1 %copy)
+  ret void
+}
+
+define void @maybe_calls_imported_held_copier(ptr %holder, ptr %from, i1 %copy) {
+entry:
+  br i1 %copy, label %then, label %done
+then:
+  call void @always_copies_held(ptr %holder, ptr %from, i1 %copy)
+  br label %done
+done:
+  ret void
+}
+
+define void @always_calls_imported_held_copier(ptr %holder, ptr %from, i1 %copy) {
+  call void @always_copies_held(ptr %holder, ptr %from, i1 %copy)
+  ret void
+}
+)IR";
+        const std::string localReaders =
+            directReader("reads_maybe_through_local_call", "maybe_calls_imported_copier") +
+            directReader("reads_always_through_local_call", "always_calls_imported_copier") +
+            heldReader("reads_maybe_held_through_local_call", "maybe_calls_imported_held_copier") +
+            heldReader("reads_always_held_through_local_call", "always_calls_imported_held_copier");
+        const std::unique_ptr<llvm::Module> uses = llvm::parseAssemblyString(
+            header + declarations + readers + localCallers + localReaders, error, context);
+        if (!definitions || !uses)
+        {
+            report.expect(false, "Conditional va_copy: the IR of the two modules does not parse");
+            return false;
+        }
+        const auto analyzeAll = [](const llvm::Function&) { return true; };
+        const UninitializedSummaryIndex index = buildUninitializedSummaryIndex(
+            *definitions, analyzeAll, static_cast<const UninitializedSummaryIndex*>(nullptr));
+        std::set<std::string> acrossModules;
+        for (const UninitializedLocalReadIssue& issue :
+             analyzeUninitializedLocalReads(*uses, analyzeAll, &index))
+        {
+            acrossModules.insert(issue.funcName);
+        }
+        std::set<std::string> expectedAcross = expected;
+        expectedAcross.insert(
+            {"reads_maybe_through_local_call", "reads_maybe_held_through_local_call"});
+        report.expect(acrossModules == expectedAcross,
+                      "Conditional va_copy: across modules, only the reads after a copy that a "
+                      "path skips are reported");
+        return report.failures == 0;
+    }
+
+    /// A va_copy through the pointer that a structure of the caller holds goes to the va_list
+    /// that this pointer designates when the copy is made: one that the function stored there
+    /// before the copy, also on both branches of a test, or the caller's own when it stores
+    /// another one after the copy. Where a path changes the pointer and another does not, where
+    /// two branches store different ones, or where a call or a store over part of it may change
+    /// it, no va_list is known to be written: the one that the caller gave stays without a
+    /// value. In one module and in another one given its summaries.
+    bool testUninitializedHeldPointerWriteGoesWhereThePointerPoints(TestReport& report)
+    {
+        using namespace ctrace::stack::analysis;
+        const std::string header = "target datalayout = \"e-m:o-i64:64-i128:128-n32:64-S128\"\n"
+                                   "target triple = \"arm64-apple-macosx15.0.0\"\n";
+        const std::string copiers = R"IR(
+declare void @llvm.va_copy.p0(ptr, ptr)
+
+define void @retargets_then_copies(ptr %holder, ptr %fresh, ptr %from, i1 %retarget) {
+  store ptr %fresh, ptr %holder
+  %target = load ptr, ptr %holder
+  call void @llvm.va_copy.p0(ptr %target, ptr %from)
+  ret void
+}
+
+define void @copies_then_retargets(ptr %holder, ptr %fresh, ptr %from, i1 %retarget) {
+  %target = load ptr, ptr %holder
+  call void @llvm.va_copy.p0(ptr %target, ptr %from)
+  store ptr %fresh, ptr %holder
+  ret void
+}
+
+define void @maybe_retargets_then_copies(ptr %holder, ptr %fresh, ptr %from, i1 %retarget) {
+entry:
+  br i1 %retarget, label %store, label %copy
+store:
+  store ptr %fresh, ptr %holder
+  br label %copy
+copy:
+  %target = load ptr, ptr %holder
+  call void @llvm.va_copy.p0(ptr %target, ptr %from)
+  ret void
+}
+
+define void @retargets_on_both_branches(ptr %holder, ptr %fresh, ptr %from, i1 %retarget) {
+entry:
+  br i1 %retarget, label %one, label %other
+one:
+  store ptr %fresh, ptr %holder
+  br label %copy
+other:
+  store ptr %fresh, ptr %holder
+  br label %copy
+copy:
+  %target = load ptr, ptr %holder
+  call void @llvm.va_copy.p0(ptr %target, ptr %from)
+  ret void
+}
+
+define void @clobbers_target_then_copies(ptr %holder, ptr %fresh, ptr %from, i1 %retarget) {
+  store i32 0, ptr %holder
+  %target = load ptr, ptr %holder
+  call void @llvm.va_copy.p0(ptr %target, ptr %from)
+  ret void
+}
+
+define void @set_target(ptr %holder, ptr %fresh) {
+  store ptr %fresh, ptr %holder
+  ret void
+}
+
+define void @calls_to_retarget_then_copies(ptr %holder, ptr %fresh, ptr %from, i1 %retarget) {
+  call void @set_target(ptr %holder, ptr %fresh)
+  %target = load ptr, ptr %holder
+  call void @llvm.va_copy.p0(ptr %target, ptr %from)
+  ret void
+}
+
+define void @retargets_to_either(ptr %holder, ptr %fresh, ptr %other, ptr %from, i1 %retarget) {
+entry:
+  br i1 %retarget, label %one, label %two
+one:
+  store ptr %fresh, ptr %holder
+  br label %copy
+two:
+  store ptr %other, ptr %holder
+  br label %copy
+copy:
+  %target = load ptr, ptr %holder
+  call void @llvm.va_copy.p0(ptr %target, ptr %from)
+  ret void
+}
+)IR";
+        // Each reader reads one of the two va_lists and gives the other one a value first.
+        const auto reader = [](const std::string& name, const std::string& copier, bool readsOld)
+        {
+            const std::string given = readsOld ? "%fresh" : "%untouched";
+            const std::string read = readsOld ? "%untouched" : "%fresh";
+            return "define ptr @" + name +
+                   "(ptr %from, i1 %retarget) {\n"
+                   "  %untouched = alloca ptr\n  %fresh = alloca ptr\n  %holder = alloca ptr\n"
+                   "  store ptr null, ptr " +
+                   given + "\n  store ptr %untouched, ptr %holder\n  call void @" + copier +
+                   "(ptr %holder, ptr %fresh, ptr %from, i1 %retarget)\n  %value = load ptr, ptr " +
+                   read + "\n  ret ptr %value\n}\n";
+        };
+        // Each reads one of the two va_lists that either branch stores, and gives the other one a
+        // value first.
+        const auto eitherReader = [](const std::string& name, const std::string& read)
+        {
+            const std::string given = read == "%fresh" ? "%other" : "%fresh";
+            return "define ptr @" + name +
+                   "(ptr %from, i1 %retarget) {\n"
+                   "  %untouched = alloca ptr\n  %fresh = alloca ptr\n  %other = alloca ptr\n"
+                   "  %holder = alloca ptr\n  store ptr null, ptr %untouched\n  store ptr null, "
+                   "ptr " +
+                   given +
+                   "\n  store ptr %untouched, ptr %holder\n"
+                   "  call void @retargets_to_either(ptr %holder, ptr %fresh, ptr %other, ptr "
+                   "%from, "
+                   "i1 %retarget)\n  %value = load ptr, ptr " +
+                   read + "\n  ret ptr %value\n}\n";
+        };
+        const std::string readers =
+            reader("reads_old_after_retarget", "retargets_then_copies", true) +
+            reader("reads_new_after_retarget", "retargets_then_copies", false) +
+            reader("reads_old_after_copy_then_retarget", "copies_then_retargets", true) +
+            reader("reads_new_after_copy_then_retarget", "copies_then_retargets", false) +
+            reader("reads_old_after_maybe_retarget", "maybe_retargets_then_copies", true) +
+            reader("reads_new_after_maybe_retarget", "maybe_retargets_then_copies", false) +
+            reader("reads_old_after_both_branches", "retargets_on_both_branches", true) +
+            reader("reads_new_after_both_branches", "retargets_on_both_branches", false) +
+            reader("reads_old_after_call_retarget", "calls_to_retarget_then_copies", true) +
+            reader("reads_old_after_clobber", "clobbers_target_then_copies", true) +
+            eitherReader("reads_fresh_after_either", "%fresh") +
+            eitherReader("reads_other_after_either", "%other");
+        const std::string declarations =
+            "declare void @retargets_then_copies(ptr, ptr, ptr, i1)\n"
+            "declare void @copies_then_retargets(ptr, ptr, ptr, i1)\n"
+            "declare void @maybe_retargets_then_copies(ptr, ptr, ptr, i1)\n"
+            "declare void @retargets_on_both_branches(ptr, ptr, ptr, i1)\n"
+            "declare void @calls_to_retarget_then_copies(ptr, ptr, ptr, i1)\n"
+            "declare void @clobbers_target_then_copies(ptr, ptr, ptr, i1)\n"
+            "declare void @retargets_to_either(ptr, ptr, ptr, ptr, i1)\n";
+        const std::set<std::string> expected{
+            "reads_old_after_retarget",       "reads_new_after_copy_then_retarget",
+            "reads_old_after_maybe_retarget", "reads_new_after_maybe_retarget",
+            "reads_old_after_both_branches",  "reads_old_after_call_retarget",
+            "reads_fresh_after_either",       "reads_other_after_either",
+            "reads_old_after_clobber"};
+
+        const auto sameModule = uninitializedReadsIn(header + copiers + readers);
+        report.expect(sameModule && *sameModule == expected,
+                      "Retargeted held pointer: in one module, the copy goes where the pointer "
+                      "points when it is made");
+
+        llvm::LLVMContext context;
+        llvm::SMDiagnostic error;
+        const std::unique_ptr<llvm::Module> definitions =
+            llvm::parseAssemblyString(header + copiers, error, context);
+        const std::unique_ptr<llvm::Module> uses =
+            llvm::parseAssemblyString(header + declarations + readers, error, context);
+        if (!definitions || !uses)
+        {
+            report.expect(false,
+                          "Retargeted held pointer: the IR of the two modules does not parse");
+            return false;
+        }
+        const auto analyzeAll = [](const llvm::Function&) { return true; };
+        const UninitializedSummaryIndex index = buildUninitializedSummaryIndex(
+            *definitions, analyzeAll, static_cast<const UninitializedSummaryIndex*>(nullptr));
+        std::set<std::string> acrossModules;
+        for (const UninitializedLocalReadIssue& issue :
+             analyzeUninitializedLocalReads(*uses, analyzeAll, &index))
+        {
+            acrossModules.insert(issue.funcName);
+        }
+        report.expect(acrossModules == expected,
+                      "Retargeted held pointer: across modules, the copy goes where the pointer "
+                      "points when it is made");
+        return report.failures == 0;
+    }
+
+    /// A function that copies through the pointer that a structure holds writes the va_list
+    /// that this pointer designates when it is called. After the caller's last store there, a
+    /// call given the structure that may store another pointer there, because its summary writes
+    /// these bytes or because no summary describes it, leaves the va_list stored before without a
+    /// known value; a call whose summary writes only another field keeps it, and so does a
+    /// memset of a known length that writes other bytes, as the padding of the structure. A
+    /// function that
+    /// stores its own pointer in the structure that its caller gave, then calls the copier,
+    /// writes its own va_list, not its caller's. In one module and in another one given its
+    /// summaries.
+    bool testUninitializedHeldPointerIsTheOneAtTheCall(TestReport& report)
+    {
+        using namespace ctrace::stack::analysis;
+        const std::string header = "target datalayout = \"e-m:o-i64:64-i128:128-n32:64-S128\"\n"
+                                   "target triple = \"arm64-apple-macosx15.0.0\"\n";
+        const std::string callees = R"IR(
+declare void @llvm.va_copy.p0(ptr, ptr)
+declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
+declare void @unknown(ptr)
+
+define void @set_target(ptr %holder, ptr %fresh) {
+  store ptr %fresh, ptr %holder
+  ret void
+}
+
+define void @set_flags(ptr %holder) {
+  %flags = getelementptr inbounds i8, ptr %holder, i64 8
+  store i32 1, ptr %flags
+  ret void
+}
+
+define void @copies_through_holder(ptr %holder, ptr %from) {
+  %target = load ptr, ptr %holder
+  call void @llvm.va_copy.p0(ptr %target, ptr %from)
+  ret void
+}
+
+define void @sets_flags_then_copies(ptr %holder, ptr %from) {
+  call void @set_flags(ptr %holder)
+  %target = load ptr, ptr %holder
+  call void @llvm.va_copy.p0(ptr %target, ptr %from)
+  ret void
+}
+
+define void @stores_own_then_copies(ptr %holder, ptr %from) {
+  %own = alloca ptr
+  store ptr %own, ptr %holder
+  call void @copies_through_holder(ptr %holder, ptr %from)
+  ret void
+}
+)IR";
+        // Each reader stores %untouched in the structure, makes the calls of @calls, and reads
+        // %untouched.
+        const auto reader = [](const std::string& name, const std::string& calls)
+        {
+            return "define ptr @" + name +
+                   "(ptr %from) {\n"
+                   "  %untouched = alloca ptr\n  %fresh = alloca ptr\n"
+                   "  %holder = alloca { ptr, i32 }\n  store ptr null, ptr %fresh\n"
+                   "  store ptr %untouched, ptr %holder\n" +
+                   calls + "  %value = load ptr, ptr %untouched\n  ret ptr %value\n}\n";
+        };
+        const std::string copies = "  call void @copies_through_holder(ptr %holder, ptr %from)\n";
+        const std::string readers =
+            reader("reads_after_copy", copies) +
+            reader("reads_after_retarget_then_copy",
+                   "  call void @set_target(ptr %holder, ptr %fresh)\n" + copies) +
+            reader("reads_after_unknown_then_copy",
+                   "  call void @unknown(ptr %holder)\n" + copies) +
+            reader("reads_after_flags_then_copy",
+                   "  call void @set_flags(ptr %holder)\n" + copies) +
+            reader("reads_after_copy_behind_flags",
+                   "  call void @sets_flags_then_copies(ptr %holder, ptr %from)\n") +
+            reader("reads_after_copy_into_own",
+                   "  call void @stores_own_then_copies(ptr %holder, ptr %from)\n") +
+            reader("reads_after_padding_set_then_copy",
+                   "  %padding = getelementptr inbounds i8, ptr %holder, i64 12\n"
+                   "  call void @llvm.memset.p0.i64(ptr %padding, i8 0, i64 4, i1 false)\n" +
+                       copies) +
+            reader("reads_after_target_set_to_zero_then_copy",
+                   "  call void @llvm.memset.p0.i64(ptr %holder, i8 0, i64 8, i1 false)\n" +
+                       copies);
+        const std::string declarations = "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)\n"
+                                         "declare void @unknown(ptr)\n"
+                                         "declare void @set_target(ptr, ptr)\n"
+                                         "declare void @set_flags(ptr)\n"
+                                         "declare void @copies_through_holder(ptr, ptr)\n"
+                                         "declare void @sets_flags_then_copies(ptr, ptr)\n"
+                                         "declare void @stores_own_then_copies(ptr, ptr)\n";
+        const std::set<std::string> expected{
+            "reads_after_retarget_then_copy", "reads_after_target_set_to_zero_then_copy",
+            "reads_after_unknown_then_copy", "reads_after_copy_into_own"};
+
+        const auto sameModule = uninitializedReadsIn(header + callees + readers);
+        report.expect(sameModule && *sameModule == expected,
+                      "Held pointer at the call: in one module, the copy goes where the pointer "
+                      "points when the copier is called");
+
+        llvm::LLVMContext context;
+        llvm::SMDiagnostic error;
+        const std::unique_ptr<llvm::Module> definitions =
+            llvm::parseAssemblyString(header + callees, error, context);
+        const std::unique_ptr<llvm::Module> uses =
+            llvm::parseAssemblyString(header + declarations + readers, error, context);
+        if (!definitions || !uses)
+        {
+            report.expect(false, "Held pointer at the call: the IR of the two modules does not "
+                                 "parse");
+            return false;
+        }
+        const auto analyzeAll = [](const llvm::Function&) { return true; };
+        const UninitializedSummaryIndex index = buildUninitializedSummaryIndex(
+            *definitions, analyzeAll, static_cast<const UninitializedSummaryIndex*>(nullptr));
+        std::set<std::string> acrossModules;
+        for (const UninitializedLocalReadIssue& issue :
+             analyzeUninitializedLocalReads(*uses, analyzeAll, &index))
+        {
+            acrossModules.insert(issue.funcName);
+        }
+        report.expect(acrossModules == expected,
+                      "Held pointer at the call: across modules, the copy goes where the pointer "
+                      "points when the copier is called");
+        return report.failures == 0;
+    }
+
+    /// A function that leaves the value of one of its parameters in a slot of what another one
+    /// points to, on every path to its return, keeps it in its summary. After a call to it, or
+    /// to a function that calls it, a copy through that slot writes the va_list that the caller
+    /// gave it: so when the caller calls the copier next, and when the function itself copies
+    /// after it. A function that stores it on one path only, or that stores another pointer,
+    /// leaves no known pointer there. In one module and in another one given its summaries.
+    bool testUninitializedSummaryKeepsThePointerLeftInASlot(TestReport& report)
+    {
+        using namespace ctrace::stack::analysis;
+        const std::string header = "target datalayout = \"e-m:o-i64:64-i128:128-n32:64-S128\"\n"
+                                   "target triple = \"arm64-apple-macosx15.0.0\"\n";
+        const std::string callees = R"IR(
+@other = global ptr null
+
+declare void @llvm.va_copy.p0(ptr, ptr)
+
+define void @set_target(ptr %holder, ptr %fresh, i1 %retarget) {
+  store ptr %fresh, ptr %holder
+  ret void
+}
+
+define void @set_target_through_call(ptr %holder, ptr %fresh, i1 %retarget) {
+  call void @set_target(ptr %holder, ptr %fresh, i1 %retarget)
+  ret void
+}
+
+define void @maybe_set_target(ptr %holder, ptr %fresh, i1 %retarget) {
+entry:
+  br i1 %retarget, label %store, label %done
+store:
+  store ptr %fresh, ptr %holder
+  br label %done
+done:
+  ret void
+}
+
+define void @set_target_to_global(ptr %holder, ptr %fresh, i1 %retarget) {
+  store ptr @other, ptr %holder
+  ret void
+}
+
+define void @copies_through_holder(ptr %holder, ptr %from) {
+  %target = load ptr, ptr %holder
+  call void @llvm.va_copy.p0(ptr %target, ptr %from)
+  ret void
+}
+
+define void @sets_target_then_copies(ptr %holder, ptr %fresh, ptr %from) {
+  call void @set_target(ptr %holder, ptr %fresh, i1 true)
+  %target = load ptr, ptr %holder
+  call void @llvm.va_copy.p0(ptr %target, ptr %from)
+  ret void
+}
+)IR";
+        // Each reader gives %untouched a value, stores it in the structure, makes the calls of
+        // @calls, and reads %fresh.
+        const auto reader = [](const std::string& name, const std::string& calls)
+        {
+            return "define ptr @" + name +
+                   "(ptr %from, i1 %retarget) {\n"
+                   "  %untouched = alloca ptr\n  %fresh = alloca ptr\n  %holder = alloca ptr\n"
+                   "  store ptr null, ptr %untouched\n  store ptr %untouched, ptr %holder\n" +
+                   calls + "  %value = load ptr, ptr %fresh\n  ret ptr %value\n}\n";
+        };
+        const auto setsThenCopies = [](const std::string& setter)
+        {
+            return "  call void @" + setter +
+                   "(ptr %holder, ptr %fresh, i1 %retarget)\n"
+                   "  call void @copies_through_holder(ptr %holder, ptr %from)\n";
+        };
+        const std::string readers =
+            reader("reads_fresh_after_set_target", setsThenCopies("set_target")) +
+            reader("reads_fresh_after_set_target_through_call",
+                   setsThenCopies("set_target_through_call")) +
+            reader("reads_fresh_after_maybe_set_target", setsThenCopies("maybe_set_target")) +
+            reader("reads_fresh_after_set_target_to_global",
+                   setsThenCopies("set_target_to_global")) +
+            reader("reads_fresh_after_copy_behind_set_target",
+                   "  call void @sets_target_then_copies(ptr %holder, ptr %fresh, ptr %from)\n");
+        const std::string declarations = "declare void @set_target(ptr, ptr, i1)\n"
+                                         "declare void @set_target_through_call(ptr, ptr, i1)\n"
+                                         "declare void @maybe_set_target(ptr, ptr, i1)\n"
+                                         "declare void @set_target_to_global(ptr, ptr, i1)\n"
+                                         "declare void @copies_through_holder(ptr, ptr)\n"
+                                         "declare void @sets_target_then_copies(ptr, ptr, ptr)\n";
+        const std::set<std::string> expected{"reads_fresh_after_maybe_set_target",
+                                             "reads_fresh_after_set_target_to_global"};
+
+        const auto sameModule = uninitializedReadsIn(header + callees + readers);
+        report.expect(sameModule && *sameModule == expected,
+                      "Pointer left in a slot: in one module, the copy after the call goes to the "
+                      "va_list that the call left there");
+
+        llvm::LLVMContext context;
+        llvm::SMDiagnostic error;
+        const std::unique_ptr<llvm::Module> definitions =
+            llvm::parseAssemblyString(header + callees, error, context);
+        const std::unique_ptr<llvm::Module> uses =
+            llvm::parseAssemblyString(header + declarations + readers, error, context);
+        if (!definitions || !uses)
+        {
+            report.expect(false, "Pointer left in a slot: the IR of the two modules does not "
+                                 "parse");
+            return false;
+        }
+        const auto analyzeAll = [](const llvm::Function&) { return true; };
+        const UninitializedSummaryIndex index = buildUninitializedSummaryIndex(
+            *definitions, analyzeAll, static_cast<const UninitializedSummaryIndex*>(nullptr));
+        std::set<std::string> acrossModules;
+        for (const UninitializedLocalReadIssue& issue :
+             analyzeUninitializedLocalReads(*uses, analyzeAll, &index))
+        {
+            acrossModules.insert(issue.funcName);
+        }
+        report.expect(acrossModules == expected,
+                      "Pointer left in a slot: across modules, the copy after the call goes to "
+                      "the va_list that the call left there");
+        return report.failures == 0;
+    }
+
+    /// A function that stores a value through the pointer that a structure of its caller holds
+    /// writes, for that caller, the bytes of the stored value where the pointer points when it
+    /// is called, also at a constant offset past it: the variable that the caller stored there
+    /// has them, the other bytes of the variable do not, and after a call that stores another
+    /// pointer in the structure, the variable stored there before does not either. In one
+    /// module and in another one given its summaries.
+    bool testUninitializedStoreThroughHeldPointerWritesForTheCaller(TestReport& report)
+    {
+        using namespace ctrace::stack::analysis;
+        const std::string header = "target datalayout = \"e-m:o-i64:64-i128:128-n32:64-S128\"\n"
+                                   "target triple = \"arm64-apple-macosx15.0.0\"\n";
+        const std::string callees = R"IR(
+define void @fills_target(ptr %holder) {
+  %target = load ptr, ptr %holder
+  store i32 1, ptr %target
+  ret void
+}
+
+define void @fills_second(ptr %holder) {
+  %target = load ptr, ptr %holder
+  %second = getelementptr inbounds i8, ptr %target, i64 4
+  store i32 1, ptr %second
+  ret void
+}
+
+define void @set_target(ptr %holder, ptr %fresh) {
+  store ptr %fresh, ptr %holder
+  ret void
+}
+)IR";
+        // Each reader stores %untouched in the structure, makes the calls of @calls, and reads
+        // the four bytes at @readOffset in %@read; %fresh is given a value first unless it is
+        // the one read.
+        const auto reader = [](const std::string& name, const std::string& calls,
+                               const std::string& read, int readOffset)
+        {
+            const std::string given =
+                read == "fresh" ? "  store i64 0, ptr %untouched\n" : "  store i64 0, ptr %fresh\n";
+            return "define i32 @" + name +
+                   "() {\n"
+                   "  %untouched = alloca [2 x i32]\n  %fresh = alloca [2 x i32]\n"
+                   "  %holder = alloca ptr\n" +
+                   given + "  store ptr %untouched, ptr %holder\n" + calls +
+                   "  %at = getelementptr inbounds i8, ptr %" + read + ", i64 " +
+                   std::to_string(readOffset) +
+                   "\n  %value = load i32, ptr %at\n  ret i32 %value\n}\n";
+        };
+        const std::string retarget = "  call void @set_target(ptr %holder, ptr %fresh)\n";
+        const std::string readers =
+            reader("reads_filled", "  call void @fills_target(ptr %holder)\n", "untouched", 0) +
+            reader("reads_past_filled", "  call void @fills_target(ptr %holder)\n", "untouched",
+                   4) +
+            reader("reads_second_filled", "  call void @fills_second(ptr %holder)\n", "untouched",
+                   4) +
+            reader("reads_old_after_retarget",
+                   retarget + "  call void @fills_target(ptr %holder)\n", "untouched", 0) +
+            reader("reads_new_after_retarget",
+                   retarget + "  call void @fills_target(ptr %holder)\n", "fresh", 0);
+        const std::string declarations = "declare void @fills_target(ptr)\n"
+                                         "declare void @fills_second(ptr)\n"
+                                         "declare void @set_target(ptr, ptr)\n";
+        const std::set<std::string> expected{"reads_past_filled", "reads_old_after_retarget"};
+
+        const auto sameModule = uninitializedReadsIn(header + callees + readers);
+        report.expect(sameModule && *sameModule == expected,
+                      "Store through a held pointer: in one module, the caller's variable has the "
+                      "stored bytes");
+
+        llvm::LLVMContext context;
+        llvm::SMDiagnostic error;
+        const std::unique_ptr<llvm::Module> definitions =
+            llvm::parseAssemblyString(header + callees, error, context);
+        const std::unique_ptr<llvm::Module> uses =
+            llvm::parseAssemblyString(header + declarations + readers, error, context);
+        if (!definitions || !uses)
+        {
+            report.expect(false, "Store through a held pointer: the IR of the two modules does "
+                                 "not parse");
+            return false;
+        }
+        const auto analyzeAll = [](const llvm::Function&) { return true; };
+        const UninitializedSummaryIndex index = buildUninitializedSummaryIndex(
+            *definitions, analyzeAll, static_cast<const UninitializedSummaryIndex*>(nullptr));
+        std::set<std::string> acrossModules;
+        for (const UninitializedLocalReadIssue& issue :
+             analyzeUninitializedLocalReads(*uses, analyzeAll, &index))
+        {
+            acrossModules.insert(issue.funcName);
+        }
+        report.expect(acrossModules == expected,
+                      "Store through a held pointer: across modules, the caller's variable has "
+                      "the stored bytes");
+        return report.failures == 0;
+    }
+
+    /// A read written once in the source may be several loads at one place: va_arg on x86_64
+    /// Linux loads the offset of the next register, then the register save area or the area of
+    /// the arguments on the stack. A va_list that nothing started is reported once there, not
+    /// once per load. Two reads at two places, two variables read at one place, and two reads at
+    /// the same line and column of two headers or of two inlined calls are each reported.
+    bool testUninitializedReadIsReportedOncePerPlace(TestReport& report)
+    {
+        using namespace ctrace::stack::analysis;
+        llvm::LLVMContext context;
+        llvm::SMDiagnostic error;
+        const std::unique_ptr<llvm::Module> module = llvm::parseAssemblyString(R"IR(
+target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-unknown-linux-gnu"
+%struct.__va_list_tag = type { i32, i32, ptr, ptr }
+
+define i32 @reads_never_started() !dbg !4 {
+entry:
+  %list = alloca [1 x %struct.__va_list_tag], align 16
+  %tag = getelementptr inbounds [1 x %struct.__va_list_tag], ptr %list, i64 0, i64 0
+  %gp_offset_p = getelementptr inbounds %struct.__va_list_tag, ptr %tag, i32 0, i32 0
+  %gp_offset = load i32, ptr %gp_offset_p, align 16, !dbg !7
+  %fits_in_gp = icmp ule i32 %gp_offset, 40
+  br i1 %fits_in_gp, label %in_reg, label %in_mem
+
+in_reg:
+  %reg_save_area_p = getelementptr inbounds %struct.__va_list_tag, ptr %tag, i32 0, i32 3
+  %reg_save_area = load ptr, ptr %reg_save_area_p, align 16, !dbg !7
+  %in_reg_address = getelementptr i8, ptr %reg_save_area, i32 %gp_offset
+  br label %end
+
+in_mem:
+  %overflow_arg_area_p = getelementptr inbounds %struct.__va_list_tag, ptr %tag, i32 0, i32 2
+  %overflow_arg_area = load ptr, ptr %overflow_arg_area_p, align 8, !dbg !7
+  br label %end
+
+end:
+  %address = phi ptr [ %in_reg_address, %in_reg ], [ %overflow_arg_area, %in_mem ]
+  %value = load i32, ptr %address, align 4
+  ret i32 %value
+}
+
+define i32 @reads_at_two_places() !dbg !8 {
+  %count = alloca i32
+  %first = load i32, ptr %count, !dbg !9
+  %second = load i32, ptr %count, !dbg !10
+  %sum = add i32 %first, %second
+  ret i32 %sum
+}
+
+define i32 @reads_two_variables_at_one_place() !dbg !11 {
+  %left = alloca i32
+  %right = alloca i32
+  %first = load i32, ptr %left, !dbg !12
+  %second = load i32, ptr %right, !dbg !12
+  %sum = add i32 %first, %second
+  ret i32 %sum
+}
+
+define i32 @reads_in_two_headers(i32 %choice) !dbg !13 {
+entry:
+  %value = alloca i32
+  %is_left = icmp eq i32 %choice, 0
+  br i1 %is_left, label %left, label %right
+
+left:
+  %from_left = load i32, ptr %value, !dbg !16
+  ret i32 %from_left
+
+right:
+  %from_right = load i32, ptr %value, !dbg !19
+  ret i32 %from_right
+}
+
+define i32 @reads_in_two_inlined_calls() !dbg !20 {
+  %count = alloca i32
+  %first = load i32, ptr %count, !dbg !23
+  %second = load i32, ptr %count, !dbg !25
+  %sum = add i32 %first, %second
+  ret i32 %sum
+}
+
+!llvm.dbg.cu = !{!0}
+!llvm.module.flags = !{!2, !3}
+!0 = distinct !DICompileUnit(language: DW_LANG_C11, file: !1, emissionKind: FullDebug)
+!1 = !DIFile(filename: "places.c", directory: "/")
+!2 = !{i32 7, !"Dwarf Version", i32 5}
+!3 = !{i32 2, !"Debug Info Version", i32 3}
+!4 = distinct !DISubprogram(name: "reads_never_started", scope: !1, file: !1, line: 1, type: !5, scopeLine: 1, spFlags: DISPFlagDefinition, unit: !0)
+!5 = !DISubroutineType(types: !6)
+!6 = !{}
+!7 = !DILocation(line: 4, column: 12, scope: !4)
+!8 = distinct !DISubprogram(name: "reads_at_two_places", scope: !1, file: !1, line: 7, type: !5, scopeLine: 7, spFlags: DISPFlagDefinition, unit: !0)
+!9 = !DILocation(line: 10, column: 12, scope: !8)
+!10 = !DILocation(line: 11, column: 12, scope: !8)
+!11 = distinct !DISubprogram(name: "reads_two_variables_at_one_place", scope: !1, file: !1, line: 14, type: !5, scopeLine: 14, spFlags: DISPFlagDefinition, unit: !0)
+!12 = !DILocation(line: 17, column: 12, scope: !11)
+!13 = distinct !DISubprogram(name: "reads_in_two_headers", scope: !1, file: !1, line: 20, type: !5, scopeLine: 20, spFlags: DISPFlagDefinition, unit: !0)
+!14 = !DIFile(filename: "left.h", directory: "/")
+!15 = !DILexicalBlockFile(scope: !13, file: !14, discriminator: 0)
+!16 = !DILocation(line: 1, column: 25, scope: !15)
+!17 = !DIFile(filename: "right.h", directory: "/")
+!18 = !DILexicalBlockFile(scope: !13, file: !17, discriminator: 0)
+!19 = !DILocation(line: 1, column: 25, scope: !18)
+!20 = distinct !DISubprogram(name: "reads_in_two_inlined_calls", scope: !1, file: !1, line: 30, type: !5, scopeLine: 30, spFlags: DISPFlagDefinition, unit: !0)
+!21 = distinct !DISubprogram(name: "get", scope: !1, file: !1, line: 26, type: !5, scopeLine: 26, spFlags: DISPFlagDefinition, unit: !0)
+!22 = !DILocation(line: 32, column: 12, scope: !20)
+!23 = !DILocation(line: 27, column: 12, scope: !21, inlinedAt: !22)
+!24 = !DILocation(line: 32, column: 25, scope: !20)
+!25 = !DILocation(line: 27, column: 12, scope: !21, inlinedAt: !24)
+)IR",
+                                                                               error, context);
+        if (!module)
+        {
+            report.expect(false, "Reads once per place: the IR does not parse");
+            return false;
+        }
+        std::map<std::string, std::vector<std::string>> reported;
+        for (const UninitializedLocalReadIssue& issue : analyzeUninitializedLocalReads(
+                 *module, [](const llvm::Function&) { return true; }, nullptr))
+        {
+            reported[issue.funcName].push_back(issue.varName);
+        }
+        for (auto& entry : reported)
+            std::sort(entry.second.begin(), entry.second.end());
+        const std::map<std::string, std::vector<std::string>> expected{
+            {"reads_never_started", {"list"}},
+            {"reads_at_two_places", {"count", "count"}},
+            {"reads_two_variables_at_one_place", {"left", "right"}},
+            {"reads_in_two_headers", {"value", "value"}},
+            {"reads_in_two_inlined_calls", {"count", "count"}},
+        };
+        report.expect(reported == expected,
+                      "Reads once per place: the loads of one va_arg give one report; two places, "
+                      "two variables, two headers or two inlined calls give two");
         return report.failures == 0;
     }
 
@@ -4234,6 +5328,14 @@ int main(int argc, char** argv)
     (void)testUninitializedLifetimeMarkersForgetWrites(report);
     (void)testUninitializedSnprintfCheckKeepsItsLifetime(report);
     (void)testUninitializedSummaryKeysAreLinkerSymbols(repoRoot, report);
+    (void)testUninitializedVaListBytesFollowTarget(report);
+    (void)testUninitializedSummaryKeepsPointeeOffsets(report);
+    (void)testUninitializedVaListCopyCountsWhenMadeBeforeEveryReturn(report);
+    (void)testUninitializedHeldPointerWriteGoesWhereThePointerPoints(report);
+    (void)testUninitializedHeldPointerIsTheOneAtTheCall(report);
+    (void)testUninitializedSummaryKeepsThePointerLeftInASlot(report);
+    (void)testUninitializedStoreThroughHeldPointerWritesForTheCaller(report);
+    (void)testUninitializedReadIsReportedOncePerPlace(report);
     (void)testUninitializedIncompleteSummaries(repoRoot, report);
     (void)testUninitializedIncompleteSummariesInOneFile(repoRoot, report);
     (void)testCrossTUDriverMarksUnconvergedCycles(report);
