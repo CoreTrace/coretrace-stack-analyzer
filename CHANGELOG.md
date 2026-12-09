@@ -60,7 +60,10 @@ Notable changes are grouped by release. See [all releases](https://github.com/Co
   another one analyzed with it, also through a pointer that the caller gives inside a structure,
   when every path to its return makes the copy, in one block or on each branch of a test: after a
   copy that a path skips, made by the function or by one it calls, the read of the caller's
-  `va_list` is still reported.
+  `va_list` is still reported. A copy through a pointer that a structure holds goes to the
+  `va_list` that this pointer designates when the copy is made: when the function stores another
+  pointer there first, the read of the `va_list` that the caller gave is still reported, and the
+  other one counts as written.
 - `scripts/ci/run_code_analysis.py` gives `--jobs=1` to each analyzer when it runs one on every
   processor. Each of them used to choose its own number of threads, as if it had every processor
   to itself. A `--jobs` or a `--config` passed through `--analyzer-arg` keeps the caller's
