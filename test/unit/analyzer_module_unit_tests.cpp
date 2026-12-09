@@ -1396,6 +1396,186 @@ define void @always_calls_imported_held_copier(ptr %holder, ptr %from, i1 %copy)
         return report.failures == 0;
     }
 
+    /// A va_copy through the pointer that a structure of the caller holds goes to the va_list
+    /// that this pointer designates when the copy is made: one that the function stored there
+    /// before the copy, also on both branches of a test, or the caller's own when it stores
+    /// another one after the copy. Where a path changes the pointer and another does not, where
+    /// two branches store different ones, or where a call or a store over part of it may change
+    /// it, no va_list is known to be written: the one that the caller gave stays without a
+    /// value. In one module and in another one given its summaries.
+    bool testUninitializedHeldPointerWriteGoesWhereThePointerPoints(TestReport& report)
+    {
+        using namespace ctrace::stack::analysis;
+        const std::string header = "target datalayout = \"e-m:o-i64:64-i128:128-n32:64-S128\"\n"
+                                   "target triple = \"arm64-apple-macosx15.0.0\"\n";
+        const std::string copiers = R"IR(
+declare void @llvm.va_copy.p0(ptr, ptr)
+
+define void @retargets_then_copies(ptr %holder, ptr %fresh, ptr %from, i1 %retarget) {
+  store ptr %fresh, ptr %holder
+  %target = load ptr, ptr %holder
+  call void @llvm.va_copy.p0(ptr %target, ptr %from)
+  ret void
+}
+
+define void @copies_then_retargets(ptr %holder, ptr %fresh, ptr %from, i1 %retarget) {
+  %target = load ptr, ptr %holder
+  call void @llvm.va_copy.p0(ptr %target, ptr %from)
+  store ptr %fresh, ptr %holder
+  ret void
+}
+
+define void @maybe_retargets_then_copies(ptr %holder, ptr %fresh, ptr %from, i1 %retarget) {
+entry:
+  br i1 %retarget, label %store, label %copy
+store:
+  store ptr %fresh, ptr %holder
+  br label %copy
+copy:
+  %target = load ptr, ptr %holder
+  call void @llvm.va_copy.p0(ptr %target, ptr %from)
+  ret void
+}
+
+define void @retargets_on_both_branches(ptr %holder, ptr %fresh, ptr %from, i1 %retarget) {
+entry:
+  br i1 %retarget, label %one, label %other
+one:
+  store ptr %fresh, ptr %holder
+  br label %copy
+other:
+  store ptr %fresh, ptr %holder
+  br label %copy
+copy:
+  %target = load ptr, ptr %holder
+  call void @llvm.va_copy.p0(ptr %target, ptr %from)
+  ret void
+}
+
+define void @clobbers_target_then_copies(ptr %holder, ptr %fresh, ptr %from, i1 %retarget) {
+  store i32 0, ptr %holder
+  %target = load ptr, ptr %holder
+  call void @llvm.va_copy.p0(ptr %target, ptr %from)
+  ret void
+}
+
+define void @set_target(ptr %holder, ptr %fresh) {
+  store ptr %fresh, ptr %holder
+  ret void
+}
+
+define void @calls_to_retarget_then_copies(ptr %holder, ptr %fresh, ptr %from, i1 %retarget) {
+  call void @set_target(ptr %holder, ptr %fresh)
+  %target = load ptr, ptr %holder
+  call void @llvm.va_copy.p0(ptr %target, ptr %from)
+  ret void
+}
+
+define void @retargets_to_either(ptr %holder, ptr %fresh, ptr %other, ptr %from, i1 %retarget) {
+entry:
+  br i1 %retarget, label %one, label %two
+one:
+  store ptr %fresh, ptr %holder
+  br label %copy
+two:
+  store ptr %other, ptr %holder
+  br label %copy
+copy:
+  %target = load ptr, ptr %holder
+  call void @llvm.va_copy.p0(ptr %target, ptr %from)
+  ret void
+}
+)IR";
+        // Each reader reads one of the two va_lists and gives the other one a value first.
+        const auto reader = [](const std::string& name, const std::string& copier, bool readsOld)
+        {
+            const std::string given = readsOld ? "%fresh" : "%untouched";
+            const std::string read = readsOld ? "%untouched" : "%fresh";
+            return "define ptr @" + name +
+                   "(ptr %from, i1 %retarget) {\n"
+                   "  %untouched = alloca ptr\n  %fresh = alloca ptr\n  %holder = alloca ptr\n"
+                   "  store ptr null, ptr " +
+                   given + "\n  store ptr %untouched, ptr %holder\n  call void @" + copier +
+                   "(ptr %holder, ptr %fresh, ptr %from, i1 %retarget)\n  %value = load ptr, ptr " +
+                   read + "\n  ret ptr %value\n}\n";
+        };
+        // Each reads one of the two va_lists that either branch stores, and gives the other one a
+        // value first.
+        const auto eitherReader = [](const std::string& name, const std::string& read)
+        {
+            const std::string given = read == "%fresh" ? "%other" : "%fresh";
+            return "define ptr @" + name +
+                   "(ptr %from, i1 %retarget) {\n"
+                   "  %untouched = alloca ptr\n  %fresh = alloca ptr\n  %other = alloca ptr\n"
+                   "  %holder = alloca ptr\n  store ptr null, ptr %untouched\n  store ptr null, "
+                   "ptr " +
+                   given +
+                   "\n  store ptr %untouched, ptr %holder\n"
+                   "  call void @retargets_to_either(ptr %holder, ptr %fresh, ptr %other, ptr "
+                   "%from, "
+                   "i1 %retarget)\n  %value = load ptr, ptr " +
+                   read + "\n  ret ptr %value\n}\n";
+        };
+        const std::string readers =
+            reader("reads_old_after_retarget", "retargets_then_copies", true) +
+            reader("reads_new_after_retarget", "retargets_then_copies", false) +
+            reader("reads_old_after_copy_then_retarget", "copies_then_retargets", true) +
+            reader("reads_new_after_copy_then_retarget", "copies_then_retargets", false) +
+            reader("reads_old_after_maybe_retarget", "maybe_retargets_then_copies", true) +
+            reader("reads_new_after_maybe_retarget", "maybe_retargets_then_copies", false) +
+            reader("reads_old_after_both_branches", "retargets_on_both_branches", true) +
+            reader("reads_new_after_both_branches", "retargets_on_both_branches", false) +
+            reader("reads_old_after_call_retarget", "calls_to_retarget_then_copies", true) +
+            reader("reads_old_after_clobber", "clobbers_target_then_copies", true) +
+            eitherReader("reads_fresh_after_either", "%fresh") +
+            eitherReader("reads_other_after_either", "%other");
+        const std::string declarations =
+            "declare void @retargets_then_copies(ptr, ptr, ptr, i1)\n"
+            "declare void @copies_then_retargets(ptr, ptr, ptr, i1)\n"
+            "declare void @maybe_retargets_then_copies(ptr, ptr, ptr, i1)\n"
+            "declare void @retargets_on_both_branches(ptr, ptr, ptr, i1)\n"
+            "declare void @calls_to_retarget_then_copies(ptr, ptr, ptr, i1)\n"
+            "declare void @clobbers_target_then_copies(ptr, ptr, ptr, i1)\n"
+            "declare void @retargets_to_either(ptr, ptr, ptr, ptr, i1)\n";
+        const std::set<std::string> expected{
+            "reads_old_after_retarget",       "reads_new_after_copy_then_retarget",
+            "reads_old_after_maybe_retarget", "reads_new_after_maybe_retarget",
+            "reads_old_after_both_branches",  "reads_old_after_call_retarget",
+            "reads_fresh_after_either",       "reads_other_after_either",
+            "reads_old_after_clobber"};
+
+        const auto sameModule = uninitializedReadsIn(header + copiers + readers);
+        report.expect(sameModule && *sameModule == expected,
+                      "Retargeted held pointer: in one module, the copy goes where the pointer "
+                      "points when it is made");
+
+        llvm::LLVMContext context;
+        llvm::SMDiagnostic error;
+        const std::unique_ptr<llvm::Module> definitions =
+            llvm::parseAssemblyString(header + copiers, error, context);
+        const std::unique_ptr<llvm::Module> uses =
+            llvm::parseAssemblyString(header + declarations + readers, error, context);
+        if (!definitions || !uses)
+        {
+            report.expect(false,
+                          "Retargeted held pointer: the IR of the two modules does not parse");
+            return false;
+        }
+        const auto analyzeAll = [](const llvm::Function&) { return true; };
+        const UninitializedSummaryIndex index = buildUninitializedSummaryIndex(
+            *definitions, analyzeAll, static_cast<const UninitializedSummaryIndex*>(nullptr));
+        std::set<std::string> acrossModules;
+        for (const UninitializedLocalReadIssue& issue :
+             analyzeUninitializedLocalReads(*uses, analyzeAll, &index))
+        {
+            acrossModules.insert(issue.funcName);
+        }
+        report.expect(acrossModules == expected,
+                      "Retargeted held pointer: across modules, the copy goes where the pointer "
+                      "points when it is made");
+        return report.failures == 0;
+    }
+
     bool testUninitializedSummaryKeysAreLinkerSymbols(const std::filesystem::path& repoRoot,
                                                       TestReport& report)
     {
@@ -4674,6 +4854,7 @@ int main(int argc, char** argv)
     (void)testUninitializedVaListBytesFollowTarget(report);
     (void)testUninitializedSummaryKeepsPointeeOffsets(report);
     (void)testUninitializedVaListCopyCountsWhenMadeBeforeEveryReturn(report);
+    (void)testUninitializedHeldPointerWriteGoesWhereThePointerPoints(report);
     (void)testUninitializedIncompleteSummaries(repoRoot, report);
     (void)testUninitializedIncompleteSummariesInOneFile(repoRoot, report);
     (void)testCrossTUDriverMarksUnconvergedCycles(report);
