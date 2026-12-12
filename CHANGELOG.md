@@ -177,6 +177,11 @@ Notable changes are grouped by release. See [all releases](https://github.com/Co
   one loaded took. The other inputs keep `<file name>.ll`. Arguments that name one file, such
   as `a/unit.c` and `./a/unit.c`, have one file, which the last of them, sorted, writes, once.
   `--timing` logs each file written.
+- The resource summary cache keys the same IR the same whatever its origin: the hash of a
+  module leaves out its identifier, which names where the IR came from (`compiled_bc` after a
+  compile, `cached_ir_bc` after a read from the compile IR cache). A run that reads its IR from
+  the compile cache now reuses the summaries the compiled run wrote, instead of computing every
+  summary again and writing it a second time (#192).
 
 ## v0.22.0
 

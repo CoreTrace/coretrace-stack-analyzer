@@ -27,6 +27,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <thread>
 #include <unordered_map>
@@ -1628,6 +1629,13 @@ static std::string md5Hex(llvm::StringRef input)
     return std::string(hex.str());
 }
 
+// Hashes a printed module into an MD5, leaving out its identifier line: the identifier
+// names where the IR came from (`compiled_bc` after a compile, `cached_ir_bc` after a read
+// from the compile IR cache), and the analysis never reads it. The same IR must hash the
+// same whatever its origin, or the resource summary cache computes the summaries of an
+// unchanged file twice and writes them twice (#192). The identifier is the first line of a
+// printed module; a write may split that line, so it is held until its newline arrives, and
+// hashed like any other content when it is not the identifier line.
 class MD5RawOStream final : public llvm::raw_ostream
 {
   public:
@@ -1639,16 +1647,11 @@ class MD5RawOStream final : public llvm::raw_ostream
     llvm::MD5::MD5Result finalize()
     {
         flush();
+        if (inIdentifierLine && !identifierLine.starts_with("; ModuleID"))
+            hasher.update(identifierLine);
         llvm::MD5::MD5Result out;
         hasher.final(out);
         return out;
-    }
-
-  private:
-    void write_impl(const char* ptr, size_t size) override
-    {
-        hasher.update(llvm::StringRef(ptr, size));
-        position += size;
     }
 
     uint64_t current_pos() const override
@@ -1656,7 +1659,34 @@ class MD5RawOStream final : public llvm::raw_ostream
         return position;
     }
 
+  private:
+    void write_impl(const char* ptr, size_t size) override
+    {
+        position += size;
+        while (size != 0 && inIdentifierLine)
+        {
+            const std::string_view line(ptr, size);
+            const auto lineEnd = line.find('\n');
+            if (lineEnd == std::string_view::npos)
+            {
+                identifierLine.append(ptr, size);
+                return;
+            }
+            const size_t take = lineEnd + 1;
+            identifierLine.append(ptr, take);
+            ptr += take;
+            size -= take;
+            inIdentifierLine = false;
+            if (!identifierLine.starts_with("; ModuleID"))
+                hasher.update(identifierLine);
+        }
+        if (size != 0)
+            hasher.update(llvm::StringRef(ptr, size));
+    }
+
     llvm::MD5 hasher;
+    std::string identifierLine;
+    bool inIdentifierLine = true;
     uint64_t position = 0;
 };
 
