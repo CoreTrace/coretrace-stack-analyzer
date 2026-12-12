@@ -2804,12 +2804,12 @@ def check_ownership_wrapper_metadata() -> bool:
         local.write_text(definition.read_text() + "\n" + caller.read_text())
         cache = tmpdir / "summaries"
         common = [
-            f"--resource-model={model}", "--warnings-only",
+            f"--resource-model={model}", "--warnings-only", "--timing",
             f"--resource-summary-cache-dir={cache}",
             f"--compile-ir-cache-dir={tmpdir / 'ir'}",
         ]
 
-        def checked_output(inputs):
+        def checked_run(inputs):
             result = run_analyzer_uncached(inputs + common)
             output = result.stdout or ""
             if not expect_returncode_zero(result, output + (result.stderr or ""), "wrapper metadata run failed"):
@@ -2817,15 +2817,38 @@ def check_ownership_wrapper_metadata() -> bool:
             if output.count("potential resource leak:") != 1 or "Function: actual_leak " not in output:
                 fail_check("only actual_leak should report a leak; wrappers must preserve metadata", output)
                 return None
-            return output
+            return result
 
-        if checked_output([str(local), "--no-resource-cross-tu"]) is None:
+        if checked_run([str(local), "--no-resource-cross-tu"]) is None:
             return False
         inputs = [str(definition), str(caller)]
-        first = checked_output(inputs)
-        if first is None or checked_output(inputs) != first:
+        first = checked_run(inputs)
+        if first is None:
+            return False
+        summaries_after_first = sorted(path.name for path in cache.glob("*.json"))
+        cached = checked_run(inputs)
+        if cached is None or (cached.stdout or "") != (first.stdout or ""):
             return fail_check("wrapper metadata differs after reading the summary cache")
-        cache_files = list(cache.glob("*.json"))
+        # Issue #192: the cached run reads its IR from the compile IR cache, so its modules
+        # carry the identifier that names that origin. It must still read the summaries the
+        # compiled run wrote: every input a cache hit, no module analysis, the same files.
+        cached_log = cached.stderr or ""
+        hits = cached_log.count("Compilation cache hit for")
+        if hits != len(inputs):
+            return fail_check(
+                f"the cached run read {hits} of {len(inputs)} inputs from the compile IR "
+                "cache, so the run does not compare a cached IR with a compiled one", cached_log)
+        if not any(", 0 module analyses)" in line
+                   for line in cached_log.splitlines()
+                   if "Cross-TU resource summary build done" in line):
+            return fail_check("the cached run computed the resource summaries again", cached_log)
+        summaries_after_cached = sorted(path.name for path in cache.glob("*.json"))
+        if summaries_after_cached != summaries_after_first:
+            return fail_check(
+                f"the cached run wrote the summary cache again: {len(summaries_after_first)} "
+                f"files after the compiled run, {len(summaries_after_cached)} after the cached one",
+                cached_log)
+        cache_files = [cache / name for name in summaries_after_cached]
         if not cache_files:
             return fail_check("wrapper metadata summary cache was not populated")
         summaries = [json.loads(path.read_text()) for path in cache_files]
@@ -2846,7 +2869,8 @@ def check_ownership_wrapper_metadata() -> bool:
                     for param in exit_summary["params"] + exit_summary["pointeeParams"]:
                         param.pop("uncertainInputs", None)
             path.write_text(json.dumps(summary))
-        if checked_output(inputs) != first:
+        rebuilt = checked_run(inputs)
+        if rebuilt is None or (rebuilt.stdout or "") != (first.stdout or ""):
             return fail_check("obsolete summaries changed the wrapper diagnostics")
         # Intermediate fixpoint keys need not be reused; active keys must be rewritten.
         if not any(json.loads(path.read_text())["schema"] == "resource-summary-cache-v6" for path in cache_files):
@@ -5660,9 +5684,10 @@ def check_resource_cache_rebuilds_alias_summaries() -> bool:
     previous version of the analyzer, under the previous cache schema, must be rebuilt: the
     summaries a run with that cache writes must be those a run with an empty cache writes, the
     wrapper's acquisition included, not only the same diagnostics. Entries for intermediate
-    rounds of the fixed point that a run does not read again may stay as they were. The cache
-    keys hash the IR as printed, which differs between a fresh compile and the compile IR cache:
-    a first run fills that cache, so that both runs compared take their IR from it.
+    rounds of the fixed point that a run does not read again may stay as they were. The second
+    run reads its IR from the compile IR cache the first run filled, and still reads the stale
+    entries by their keys: the cache keys hash the printed IR without the module identifier,
+    which names the origin of the IR (#192).
     """
     print("=== Testing that resource summaries cached by a previous schema are rebuilt ===")
     ok = True
@@ -5698,7 +5723,6 @@ def check_resource_cache_rebuilds_alias_summaries() -> bool:
                      f"--resource-summary-cache-dir={cache}"]
                 )
 
-            run(root / f"warm-up-{target}")
             first = run(cold)
             expected = {path.name: json.loads(path.read_text()) for path in cold.glob("*.json")}
             if first.returncode != 0 or not any(acquires(s) for s in expected.values()):
